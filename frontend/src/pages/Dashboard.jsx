@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { useTelemetry } from "../context/TelemetryContext";
+import MapTracking from "./MapTracking";
 import AltitudeCard from "../components/cards/AltitudeCard";
 import BatteryCard from "../components/cards/BatteryCard";
 import GPSCard from "../components/cards/GPSCard";
@@ -242,6 +243,11 @@ export default function Dashboard() {
                     </div>
                 </div>
 
+            </div>
+
+            {/* Embedded Live Map Tracking */}
+            <div className="min-h-[520px] flex flex-col">
+                <MapTracking />
             </div>
         </div>
     );

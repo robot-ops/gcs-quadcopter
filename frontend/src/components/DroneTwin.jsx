@@ -19,13 +19,10 @@ export default function DroneTwin() {
   useEffect(() => {
     if (!droneGroupRef.current) return;
 
-    // Aerospace convention: 
-    // Roll represents rotation around X-axis (or local longitudinal axis)
-    // Pitch represents rotation around Z-axis (or local lateral axis)
-    // Yaw represents rotation around Y-axis (vertical axis)
-    const rollRad = (currentTelemetry?.roll || 0) * (Math.PI / 180);
-    const pitchRad = (currentTelemetry?.pitch || 0) * (Math.PI / 180);
-    const yawRad = (currentTelemetry?.yaw || 0) * (Math.PI / 180);
+    // The GLB visual uses the opposite sign convention from MAVLink attitude values.
+    const rollRad = -(currentTelemetry?.roll || 0) * (Math.PI / 180);
+    const pitchRad = -(currentTelemetry?.pitch || 0) * (Math.PI / 180);
+    const yawRad = -(currentTelemetry?.yaw || 0) * (Math.PI / 180);
 
     // Apply rotation
     droneGroupRef.current.rotation.set(pitchRad, yawRad, rollRad);

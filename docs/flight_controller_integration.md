@@ -97,3 +97,7 @@ Argumen yang didukung:
 * `--baud`: Baud rate radio telemetri (default: `57600`).
 * `--url`: URL server backend FastAPI (lokal `http://127.0.0.1:8000` atau URL/IP VPS produksi).
 * `--disarm-delay`: Durasi auto-disarm Pixhawk dalam detik (`0` untuk menonaktifkan auto-disarm saat pengujian darat).
+
+## 4. Pengambilalihan RC saat misi AUTO
+
+Gerakan stik RC tidak mengambil alih kendali saat ArduCopter menjalankan misi dalam mode `AUTO`. Untuk pengambilalihan darurat, konfigurasi sakelar mode pada transmitter agar pilot dapat berpindah langsung ke mode kendali yang sesuai dengan wahana dan kondisi operasi. Jangan mengandalkan deteksi gerakan stik oleh GCS sebagai pemicu otomatis; GCS tidak mengubah mode hanya karena stik bergerak. Uji pemetaan sakelar dan perpindahan mode di SITL atau di darat dengan propeler dilepas sebelum operasi terbang.

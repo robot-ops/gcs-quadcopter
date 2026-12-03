@@ -52,6 +52,7 @@ function MapFollower({ position, droneState }) {
 export default function Mission() {
     const { 
       currentTelemetry, 
+      isAirborne,
       telemetryHistory,
       waypoints, 
       addWaypoint, 
@@ -60,20 +61,19 @@ export default function Mission() {
       clearWaypoints, 
       uploadMissionToDrone,
       commandDrone, 
-      droneState 
+      droneState,
+      missionUploadStatus,
+      useSimulation
     } = useTelemetry();
 
     const [isUploading, setIsUploading] = useState(false);
-    const [uploadSuccess, setUploadSuccess] = useState(false);
 
     const handleUpload = async () => {
         setIsUploading(true);
-        setUploadSuccess(false);
-        const res = await uploadMissionToDrone();
-        setIsUploading(false);
-        if (res) {
-            setUploadSuccess(true);
-            setTimeout(() => setUploadSuccess(false), 4000);
+        try {
+            await uploadMissionToDrone();
+        } finally {
+            setIsUploading(false);
         }
     };
 
@@ -115,13 +115,24 @@ export default function Mission() {
                     </button>
                     <button
                         onClick={handleUpload}
-                        disabled={isUploading || waypoints.length === 0}
+                        disabled={isUploading || missionUploadStatus === "pending" || waypoints.length === 0}
                         className="glass-btn-secondary flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider border-amber-500/30 text-amber-700 hover:bg-amber-500/10 disabled:opacity-50"
                     >
-                        {uploadSuccess ? <CheckCircle2 size={14} className="text-emerald-600" /> : <UploadCloud size={14} />}
-                        {isUploading ? "Uploading..." : uploadSuccess ? "Uploaded to Pixhawk" : "Upload to Pixhawk"}
+                        {missionUploadStatus === "success" ? <CheckCircle2 size={14} className="text-emerald-600" /> : <UploadCloud size={14} />}
+                        {isUploading ? "Sending..." :
+                            missionUploadStatus === "pending" ? "Waiting for Pixhawk..." :
+                            missionUploadStatus === "success" ? (useSimulation ? "Loaded in Simulator" : "Uploaded to Pixhawk") :
+                            missionUploadStatus === "error" ? "Upload failed - retry" : "Upload to Pixhawk"}
                     </button>
-                    {droneState === "DISARMED" ? (
+                    {isAirborne ? (
+                        <button
+                            onClick={() => commandDrone("RTL")}
+                            className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider bg-rose-500 hover:bg-rose-600 border-rose-500/25"
+                        >
+                            <Navigation size={14} />
+                            Abort / RTL
+                        </button>
+                    ) : droneState === "DISARMED" ? (
                         <button
                             onClick={() => commandDrone("ARM")}
                             className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider"
@@ -137,15 +148,7 @@ export default function Mission() {
                             <Play size={14} />
                             Start Auto Mission
                         </button>
-                    ) : (
-                        <button
-                            onClick={() => commandDrone("RTL")}
-                            className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider bg-rose-500 hover:bg-rose-600 border-rose-500/25"
-                        >
-                            <Navigation size={14} />
-                            Abort / RTL
-                        </button>
-                    )}
+                    ) : null}
                 </div>
             </div>
 

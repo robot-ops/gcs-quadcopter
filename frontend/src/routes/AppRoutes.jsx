@@ -12,7 +12,6 @@ import Login from "../pages/Login";
 import Dashboard from "../pages/Dashboard";
 import Telemetry from "../pages/Telemetry";
 import Mission from "../pages/Mission";
-import MapTracking from "../pages/MapTracking";
 import FlightLogs from "../pages/FlightLogs";
 import Settings from "../pages/Settings";
 import DashboardLayout from "../components/layout/DashboardLayout";
@@ -74,13 +73,7 @@ export default function AppRoutes() {
                         }
                     />
 
-                    <Route path="/tracking"
-                        element={
-                            <ProtectedRoute>
-                                <MapTracking />
-                            </ProtectedRoute>
-                        }
-                    />
+                    <Route path="/tracking" element={<Navigate to="/dashboard" replace />} />
 
 
 

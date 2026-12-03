@@ -6,20 +6,44 @@ import {
     LogOut,
     Zap,
     Activity,
+    Usb,
+    Info,
 } from "lucide-react";
+import { useState } from "react";
 import { useTelemetry } from "../../context/TelemetryContext";
 import { useAuth } from "../../context/AuthContext";
+import { isWebSerialSupported } from "../../services/webSerialMavlink";
 
 export default function Navbar() {
     const {
         currentTelemetry,
+        isAirborne,
         isSocketConnected,
         droneState,
         commandDrone,
         useSimulation,
         setUseSimulation,
+        isSerialConnected,
+        serialBaudRate,
+        setSerialBaudRate,
+        connectSerial,
+        disconnectSerial,
     } = useTelemetry();
     const { logout } = useAuth();
+    const [showSerialInfo, setShowSerialInfo] = useState(false);
+    const serialSupported = isWebSerialSupported();
+
+    const handleSerialToggle = async () => {
+        if (isSerialConnected) {
+            await disconnectSerial();
+            return;
+        }
+        try {
+            await connectSerial();
+        } catch (err) {
+            alert(err?.message || "Gagal membuka port serial.");
+        }
+    };
 
     // Get battery color
     const getBatteryColor = (level) => {
@@ -42,7 +66,62 @@ export default function Navbar() {
             </div>
 
             {/* Quick Status / Indicators */}
-            <div className="flex items-center gap-6">
+            <div className="flex items-center gap-4">
+                {/* INAV-style Web Serial Connector */}
+                <div className="relative flex items-center gap-1.5 bg-stone-900/5 border border-stone-300/60 rounded-lg px-2 py-1">
+                    <select
+                        value={serialBaudRate}
+                        onChange={(e) => setSerialBaudRate(Number(e.target.value))}
+                        disabled={isSerialConnected}
+                        aria-label="Baud Rate"
+                        className="bg-transparent text-xs font-mono font-semibold text-stone-700 focus:outline-none cursor-pointer disabled:opacity-50"
+                    >
+                        <option value={57600}>57600</option>
+                        <option value={115200}>115200</option>
+                        <option value={921600}>921600</option>
+                        <option value={38400}>38400</option>
+                        <option value={19200}>19200</option>
+                        <option value={9600}>9600</option>
+                    </select>
+
+                    <button
+                        onClick={handleSerialToggle}
+                        disabled={!serialSupported}
+                        title={serialSupported ? (isSerialConnected ? "Disconnect USB/Telemetry" : "Connect USB/Telemetry (Web Serial)") : "Browser tidak mendukung Web Serial"}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold uppercase tracking-wider display-font transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                            isSerialConnected
+                                ? "bg-red-500 text-white hover:bg-red-600 shadow-xs"
+                                : "bg-sky-500 text-white hover:bg-sky-600 shadow-xs"
+                        }`}
+                    >
+                        <Usb size={13} />
+                        <span>{isSerialConnected ? "Disconnect" : "Connect"}</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={() => setShowSerialInfo((v) => !v)}
+                        aria-label="Info Web Serial"
+                        className="p-1 text-stone-500 hover:text-stone-800 cursor-pointer"
+                    >
+                        <Info size={14} />
+                    </button>
+
+                    {showSerialInfo && (
+                        <div className="absolute right-0 top-11 w-72 p-3 rounded-lg bg-stone-900 text-stone-100 text-xs shadow-xl border border-stone-700 z-50 space-y-1.5">
+                            <p className="font-semibold text-sky-400">Koneksi Langsung via Browser (Web Serial)</p>
+                            <ul className="list-disc pl-4 space-y-1 text-stone-300">
+                                <li>Wajib diakses via <b>HTTPS</b> (atau <code>localhost</code>).</li>
+                                <li>Gunakan browser <b>Chrome, Edge, atau Opera</b>.</li>
+                                <li>Pilih baud rate (default <code>57600</code> untuk radio 433MHz), klik <b>Connect</b>, lalu pilih port COM Pixhawk di popup browser.</li>
+                            </ul>
+                            {!serialSupported && (
+                                <p className="text-amber-400 font-semibold">Browser ini tidak mendukung Web Serial API.</p>
+                            )}
+                        </div>
+                    )}
+                </div>
+
                 {/* Simulation Toggle */}
                 <button
                     onClick={() => setUseSimulation((prev) => !prev)}
@@ -107,7 +186,14 @@ export default function Navbar() {
 
                 {/* Simulated Drone Commands */}
                 <div className="flex items-center gap-2 border-l border-amber-500/10 pl-4">
-                    {droneState === "DISARMED" ? (
+                    {isAirborne ? (
+                        <button
+                            onClick={() => commandDrone("LAND")}
+                            className="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
+                        >
+                            Land Drone
+                        </button>
+                    ) : droneState === "DISARMED" ? (
                         <button
                             onClick={() => commandDrone("ARM")}
                             className="px-3 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
@@ -128,15 +214,16 @@ export default function Navbar() {
                             >
                                 Takeoff
                             </button>
+                            {!useSimulation && (
+                                <button
+                                    onClick={() => commandDrone("LAND")}
+                                    className="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
+                                >
+                                    Land Drone
+                                </button>
+                            )}
                         </div>
-                    ) : (
-                        <button
-                            onClick={() => commandDrone("LAND")}
-                            className="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
-                        >
-                            Land Drone
-                        </button>
-                    )}
+                    ) : null}
                 </div>
 
                 {/* Log out */}

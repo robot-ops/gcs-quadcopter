@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useRef } from "react";
 import { getLatestTelemetry, getTelemetryHistory, uploadMissionApi, getLatestMissionApi, getFlightLogsApi, deleteFlightLogApi } from "../api/telemetryApi";
+import { connectWebSerial } from "../services/webSerialMavlink";
 
 const TelemetryContext = createContext(null);
 
@@ -70,6 +71,73 @@ export function TelemetryProvider({ children }) {
   const [settings, setSettings] = useState(loadSavedSettings);
   const socketRef = useRef(null);
   const simulatedTimerRef = useRef(null);
+  const serialConnRef = useRef(null);
+  const [isSerialConnected, setIsSerialConnected] = useState(false);
+  const [serialBaudRate, setSerialBaudRate] = useState(57600);
+  const [missionUploadStatus, setMissionUploadStatus] = useState("idle");
+  const missionUploadTimerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (missionUploadTimerRef.current) {
+      clearTimeout(missionUploadTimerRef.current);
+    }
+  }, []);
+
+  const connectSerial = async (baudOverride) => {
+    const baud = baudOverride ?? serialBaudRate;
+    try {
+      setUseSimulation(false);
+      const conn = await connectWebSerial({
+        baudRate: baud,
+        onTelemetry: (patch) => {
+          setCurrentTelemetry((prev) => {
+            const next = { ...prev, ...patch, created_at: new Date().toISOString() };
+            setTelemetryHistory((h) => [...h.slice(-59), next]);
+            return next;
+          });
+        },
+        onStatus: ({ armed, commandAck, statusText }) => {
+          if (typeof armed === "boolean") {
+            setDroneState((prev) => {
+              if (armed && prev === "DISARMED") return "ARMED";
+              if (!armed && prev !== "DISARMED") return "DISARMED";
+              return prev;
+            });
+          }
+          if (commandAck) {
+            const { cmdId, result } = commandAck;
+            addEventLog(
+              result === 0
+                ? `[PIXHAWK] Command ${cmdId} ACCEPTED`
+                : `[PIXHAWK] Command ${cmdId} REJECTED (code ${result})`,
+              result === 0 ? "success" : "warning"
+            );
+          }
+          if (statusText) {
+            addEventLog(`[PIXHAWK] ${statusText}`, "warning");
+          }
+        },
+        onLog: (text, type) => addEventLog(text, type),
+        onDisconnect: () => {
+          serialConnRef.current = null;
+          setIsSerialConnected(false);
+        },
+      });
+      serialConnRef.current = conn;
+      setIsSerialConnected(true);
+    } catch (err) {
+      addEventLog(err.message || "Gagal menghubungkan Web Serial", "error");
+      throw err;
+    }
+  };
+
+  const disconnectSerial = async () => {
+    if (serialConnRef.current) {
+      await serialConnRef.current.disconnect();
+      serialConnRef.current = null;
+      setIsSerialConnected(false);
+    }
+  };
 
   // Flight log collection for the flight log page
   const [flightLogs, setFlightLogs] = useState([]);
@@ -156,7 +224,7 @@ export function TelemetryProvider({ children }) {
                 return next.slice(-60);
               });
             } else if (msg.event === "event_log" && msg.data) {
-              const { text, type, drone_state } = msg.data;
+              const { text, type, drone_state, mission_upload_status } = msg.data;
               if (text) {
                 addEventLog(text, type || "info");
                 if (text.includes("Flight session saved")) {
@@ -167,6 +235,13 @@ export function TelemetryProvider({ children }) {
               }
               if (drone_state) {
                 setDroneState(drone_state);
+              }
+              if (mission_upload_status) {
+                setMissionUploadStatus(mission_upload_status);
+                if (mission_upload_status !== "pending" && missionUploadTimerRef.current) {
+                  clearTimeout(missionUploadTimerRef.current);
+                  missionUploadTimerRef.current = null;
+                }
               }
             } else if (msg.event === "command" && msg.data) {
               const cmd = msg.data.command;
@@ -353,6 +428,12 @@ export function TelemetryProvider({ children }) {
           setDroneState("LANDING");
         }
       }
+    } else if (isSerialConnected && serialConnRef.current) {
+      serialConnRef.current.sendCommand(cmd).then((ok) => {
+        if (!ok) addEventLog(`[SERIAL] Command ${cmd} belum didukung di Web Serial.`, "warning");
+      }).catch((err) => {
+        addEventLog(`[SERIAL] Gagal kirim ${cmd}: ${err.message}`, "error");
+      });
     } else {
       if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
         socketRef.current.send(JSON.stringify({
@@ -393,16 +474,39 @@ export function TelemetryProvider({ children }) {
   };
 
   const uploadMissionToDrone = async () => {
+    if (missionUploadTimerRef.current) {
+      clearTimeout(missionUploadTimerRef.current);
+      missionUploadTimerRef.current = null;
+    }
+
     if (waypoints.length === 0) {
       addEventLog("[GCS] Cannot upload empty waypoint list.", "warn");
+      setMissionUploadStatus("error");
       return false;
     }
     addEventLog(`[GCS] Saving & uploading ${waypoints.length} waypoints to Pixhawk...`, "system");
 
     if (useSimulation) {
       addEventLog(`[SIM] ${waypoints.length} waypoints loaded into simulator queue.`, "info");
+      setMissionUploadStatus("success");
       return true;
     }
+
+    if (isSerialConnected) {
+      addEventLog("[GCS] Mission upload is not supported over the direct Web Serial connection.", "warn");
+      setMissionUploadStatus("error");
+      return false;
+    }
+
+    setMissionUploadStatus("pending");
+    if (missionUploadTimerRef.current) {
+      clearTimeout(missionUploadTimerRef.current);
+    }
+    missionUploadTimerRef.current = setTimeout(() => {
+      missionUploadTimerRef.current = null;
+      setMissionUploadStatus("error");
+      addEventLog("[GCS] Timed out waiting for Pixhawk mission upload confirmation.", "error");
+    }, 30000);
 
     try {
       await uploadMissionApi(activeDroneId, waypoints);
@@ -417,6 +521,11 @@ export function TelemetryProvider({ children }) {
         return true;
       }
       addEventLog("[GCS] Failed to upload mission: Backend/WebSocket unreachable.", "warn");
+      if (missionUploadTimerRef.current) {
+        clearTimeout(missionUploadTimerRef.current);
+        missionUploadTimerRef.current = null;
+      }
+      setMissionUploadStatus("error");
       return false;
     }
   };
@@ -465,7 +574,14 @@ export function TelemetryProvider({ children }) {
       settings,
       updateSettings,
       eventLogs,
-      addEventLog
+      addEventLog,
+      isAirborne: currentTelemetry.altitude > 0.5 || ["TAKEOFF", "FLYING", "LANDING"].includes(droneState),
+      missionUploadStatus,
+      isSerialConnected,
+      serialBaudRate,
+      setSerialBaudRate,
+      connectSerial,
+      disconnectSerial
     }}>
       {children}
     </TelemetryContext.Provider>

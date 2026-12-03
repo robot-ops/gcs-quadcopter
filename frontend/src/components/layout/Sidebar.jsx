@@ -51,11 +51,6 @@ export default function Sidebar() {
                     Dashboard
                 </NavLink>
 
-                <NavLink to="/tracking" className={linkClass}>
-                    <Compass size={20} />
-                    Map Tracking
-                </NavLink>
-
                 <NavLink to="/telemetry" className={linkClass}>
                     <Radio size={20} />
                     Telemetry Logs

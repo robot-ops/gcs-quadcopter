@@ -36,6 +36,8 @@ shared_context = {
     "armed": False,
     "flight_mode": "STABILIZE",
     "uploading_mission": False,
+    "mission_upload_phase": None,
+    "mission_upload_started_at": None,
     "pending_waypoints": [],
     "flight_start_time": None,
     "max_alt": 0.0,
@@ -50,16 +52,16 @@ shared_context = {
 ws_outgoing_queue = []
 ws_queue_lock = threading.Lock()
 
-def queue_web_log(text, log_type="info", drone_state=None):
+def queue_web_log(text, log_type="info", drone_state=None, mission_upload_status=None):
+    data = {
+        "text": text,
+        "type": log_type,
+        "drone_state": drone_state
+    }
+    if mission_upload_status:
+        data["mission_upload_status"] = mission_upload_status
     with ws_queue_lock:
-        ws_outgoing_queue.append({
-            "event": "event_log",
-            "data": {
-                "text": text,
-                "type": log_type,
-                "drone_state": drone_state
-            }
-        })
+        ws_outgoing_queue.append({"event": "event_log", "data": data})
 
 telemetry_data = {
     "drone_id": DRONE_ID,
@@ -192,24 +194,78 @@ def start_mission_upload(master, waypoints):
     if not waypoints:
         print("[!] Daftar waypoint kosong. Mengabaikan upload.")
         return
-    shared_context["pending_waypoints"] = waypoints
+    shared_context["pending_waypoints"] = list(waypoints)
     shared_context["uploading_mission"] = True
+    shared_context["mission_upload_phase"] = "clearing"
+    shared_context["mission_upload_started_at"] = time.monotonic()
     total_count = len(waypoints) + 1  # Index 0 adalah Home Location / Takeoff
     print(f"\n[MISSION] Memulai upload {len(waypoints)} waypoint ke Pixhawk (Total item: {total_count})...")
-    queue_web_log(f"[GCS] Uploading {len(waypoints)} waypoints to Pixhawk EEPROM...", "system")
+    queue_web_log(f"[GCS] Uploading {len(waypoints)} waypoints to Pixhawk EEPROM...", "system", mission_upload_status="pending")
     try:
-        master.mav.mission_clear_all_send(master.target_system, master.target_component)
-        time.sleep(0.05)
-        master.mav.mission_count_send(
+        master.mav.mission_clear_all_send(
             master.target_system,
             master.target_component,
-            total_count,
             mavutil.mavlink.MAV_MISSION_TYPE_MISSION
         )
     except Exception as e:
-        shared_context["uploading_mission"] = False
         print(f"[!] Error inisiasi upload waypoint: {e}")
-        queue_web_log(f"[GCS] Mission Upload Error: {e}", "warn")
+        finish_mission_upload(
+            "error",
+            f"[GCS] Mission Upload Error: {e}",
+            "warn"
+        )
+
+def finish_mission_upload(status, message, log_type):
+    shared_context["uploading_mission"] = False
+    shared_context["mission_upload_phase"] = None
+    shared_context["mission_upload_started_at"] = None
+    shared_context["pending_waypoints"] = []
+    queue_web_log(message, log_type, mission_upload_status=status)
+
+def handle_mission_ack(master, msg):
+    phase = shared_context.get("mission_upload_phase")
+    if phase == "clearing":
+        if msg.type != mavutil.mavlink.MAV_MISSION_ACCEPTED:
+            finish_mission_upload(
+                "error",
+                f"[PIXHAWK] Mission clear rejected (ACK: {msg.type}).",
+                "warn"
+            )
+            return
+
+        total_count = len(shared_context["pending_waypoints"]) + 1
+        shared_context["mission_upload_phase"] = "uploading"
+        try:
+            master.mav.mission_count_send(
+                master.target_system,
+                master.target_component,
+                total_count,
+                mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+            )
+        except Exception as exc:
+            finish_mission_upload(
+                "error",
+                f"[GCS] Failed to send mission count: {exc}",
+                "warn"
+            )
+            return
+        print(f"[MISSION] Pixhawk cleared; sending {total_count} mission items.")
+    elif phase == "uploading":
+        waypoints = shared_context.get("pending_waypoints", [])
+        if msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
+            print(f"\n[+] ✅ SEMUA {len(waypoints)} WAYPOINT BERHASIL DISIMPAN KE PIXHAWK!")
+            finish_mission_upload(
+                "success",
+                f"[PIXHAWK] Mission Loaded Successfully ({len(waypoints)} Waypoints)",
+                "info"
+            )
+        else:
+            print(f"\n[!] ❌ Gagal upload mission: MAV_MISSION_ACK type = {msg.type}")
+            finish_mission_upload(
+                "error",
+                f"[PIXHAWK] Mission Upload Failed (ACK: {msg.type})",
+                "warn"
+            )
 
 def execute_command(master, cmd):
     cmd = cmd.strip().upper()
@@ -297,6 +353,14 @@ def mavlink_reader_thread(master):
 
     while shared_context["running"]:
         try:
+            upload_started_at = shared_context.get("mission_upload_started_at")
+            if upload_started_at and time.monotonic() - upload_started_at > 30:
+                finish_mission_upload(
+                    "error",
+                    "[PIXHAWK] Mission upload timed out waiting for a MAVLink response.",
+                    "warn"
+                )
+
             msg = master.recv_match(blocking=True, timeout=0.5)
             if not msg:
                 continue
@@ -304,7 +368,7 @@ def mavlink_reader_thread(master):
             msg_type = msg.get_type()
 
             if msg_type in ('MISSION_REQUEST', 'MISSION_REQUEST_INT'):
-                if shared_context.get("uploading_mission") and shared_context.get("pending_waypoints"):
+                if shared_context.get("mission_upload_phase") == "uploading" and shared_context.get("pending_waypoints"):
                     seq = msg.seq
                     wps = shared_context["pending_waypoints"]
                     total_count = len(wps) + 1
@@ -341,15 +405,7 @@ def mavlink_reader_thread(master):
                         print(f"  -> Terkirim WP #{seq}: Lat {wp['lat']:.6f}, Lng {wp['lng']:.6f}, Alt {wp.get('alt', 15.0)}m")
 
             elif msg_type == 'MISSION_ACK':
-                if shared_context.get("uploading_mission"):
-                    shared_context["uploading_mission"] = False
-                    wps = shared_context.get("pending_waypoints", [])
-                    if msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
-                        print(f"\n[+] ✅ SEMUA {len(wps)} WAYPOINT BERHASIL DISIMPAN KE PIXHAWK!")
-                        queue_web_log(f"[PIXHAWK] Mission Loaded Successfully ({len(wps)} Waypoints)", "info")
-                    else:
-                        print(f"\n[!] ❌ Gagal upload mission: MAV_MISSION_ACK type = {msg.type}")
-                        queue_web_log(f"[PIXHAWK] Mission Upload Failed (ACK: {msg.type})", "warn")
+                handle_mission_ack(master, msg)
 
             elif msg_type == 'HEARTBEAT':
                 if msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
