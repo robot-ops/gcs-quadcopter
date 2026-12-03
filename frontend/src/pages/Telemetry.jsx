@@ -13,6 +13,7 @@ import {
   Legend
 } from "recharts";
 import { History, Download } from "lucide-react";
+import { headingDegrees } from "../utils/heading";
 
 export default function Telemetry() {
     const { telemetryHistory } = useTelemetry();
@@ -237,13 +238,17 @@ export default function Telemetry() {
                                         <td className="p-3.5 mono-font text-stone-800">{log.speed.toFixed(1)} m/s</td>
                                         <td className="p-3.5">
                                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                                log.battery < 20 ? "bg-rose-500/15 text-rose-700" : "bg-emerald-500/15 text-emerald-700"
+                                                log.battery < 0
+                                                    ? "bg-stone-500/15 text-stone-600"
+                                                    : log.battery < 20
+                                                        ? "bg-rose-500/15 text-rose-700"
+                                                        : "bg-emerald-500/15 text-emerald-700"
                                             }`}>
-                                                {log.battery}%
+                                                {log.battery < 0 ? "—" : `${log.battery}%`}
                                             </span>
                                         </td>
                                         <td className="p-3.5 mono-font">
-                                            {log.roll.toFixed(1)}° / {log.pitch.toFixed(1)}° / {log.yaw.toFixed(0)}°
+                                            {log.roll.toFixed(1)}° / {log.pitch.toFixed(1)}° / {headingDegrees(log.yaw)}°
                                         </td>
                                         <td className="p-3.5 mono-font">
                                             {log.rssi} dBm / {log.snr.toFixed(1)} dB

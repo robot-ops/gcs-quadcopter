@@ -45,12 +45,45 @@ shared_context = {
     "speed_count": 0,
     "gps_fix": 0,
     "gps_sats": 0,
-    "gps_hdop": 99.9
+    "gps_hdop": 99.9,
+    "last_radio_status_at": 0.0
 }
 
 # Queue untuk mengirim event log ke frontend lewat WebSocket
 ws_outgoing_queue = []
 ws_queue_lock = threading.Lock()
+
+def normalize_heading(degrees):
+    """MAVLink yaw is -180..180; compass headings must be 0..360."""
+    return round(float(degrees) % 360.0, 1)
+
+# LiPo per-cell voltage -> percentage, used only when the flight controller
+# reports a pack voltage but no battery_remaining (common with analog PMs).
+LIPO_CURVE = [
+    (4.20, 100), (4.10, 90), (4.00, 80), (3.90, 70), (3.80, 60),
+    (3.70, 50), (3.60, 40), (3.50, 30), (3.40, 20), (3.30, 10),
+    (3.20, 5), (3.00, 0),
+]
+
+def estimate_battery_percent(voltage_v):
+    if not voltage_v or voltage_v <= 0:
+        return None
+    cells = max(1, min(8, round(voltage_v / 3.85)))
+    cell_v = voltage_v / cells
+    if cell_v >= 4.2:
+        return 100
+    if cell_v <= 3.0:
+        return 0
+    for (v1, p1), (v2, p2) in zip(LIPO_CURVE, LIPO_CURVE[1:]):
+        if cell_v >= v2:
+            return int(round(p2 + (p1 - p2) * (cell_v - v2) / (v1 - v2)))
+    return 0
+
+def apply_battery_fallback():
+    if telemetry_data["battery"] < 0 and telemetry_data.get("voltage"):
+        estimated = estimate_battery_percent(telemetry_data["voltage"])
+        if estimated is not None:
+            telemetry_data["battery"] = float(estimated)
 
 def queue_web_log(text, log_type="info", drone_state=None, mission_upload_status=None):
     data = {
@@ -63,6 +96,8 @@ def queue_web_log(text, log_type="info", drone_state=None, mission_upload_status
     with ws_queue_lock:
         ws_outgoing_queue.append({"event": "event_log", "data": data})
 
+# -1 / 0 sentinels mean "not received yet" so the GCS shows "--" instead of a
+# fake value. They are overwritten as soon as the flight controller reports.
 telemetry_data = {
     "drone_id": DRONE_ID,
     "latitude": 0.0,
@@ -71,10 +106,12 @@ telemetry_data = {
     "roll": 0.0,
     "pitch": 0.0,
     "yaw": 0.0,
-    "battery": 100.0,
+    "battery": -1.0,
+    "voltage": None,
     "speed": 0.0,
-    "rssi": -50,
-    "snr": 20.0
+    "rssi": 0,
+    "snr": 0.0,
+    "lq": None
 }
 
 def get_jwt_token(backend_url):
@@ -112,6 +149,7 @@ def request_message_streams(master):
             (mavutil.mavlink.MAV_DATA_STREAM_EXTENDED_STATUS, 4), # Sys Status, Battery, GPS_RAW_INT
             (mavutil.mavlink.MAV_DATA_STREAM_RAW_SENSORS, 2), # Raw IMU / GPS sensors
             (mavutil.mavlink.MAV_DATA_STREAM_RAW_CONTROLLER, 2),
+            (mavutil.mavlink.MAV_DATA_STREAM_RC_CHANNELS, 5), # RC_CHANNELS (ELRS RSSI/LQ fallback)
         ]
         for stream_id, rate in streams:
             master.mav.request_data_stream_send(
@@ -459,10 +497,10 @@ def mavlink_reader_thread(master):
                             break
 
             elif msg_type == 'ATTITUDE':
-                # Convert radians ke derajat
+                # Convert radians ke derajat; yaw dinormalisasi ke 0..360
                 telemetry_data["roll"] = round(math.degrees(msg.roll), 1)
                 telemetry_data["pitch"] = round(math.degrees(msg.pitch), 1)
-                telemetry_data["yaw"] = round(math.degrees(msg.yaw), 1)
+                telemetry_data["yaw"] = normalize_heading(math.degrees(msg.yaw))
 
             elif msg_type == 'GLOBAL_POSITION_INT':
                 lat_val = round(msg.lat / 1e7, 6)
@@ -471,6 +509,9 @@ def mavlink_reader_thread(master):
                     telemetry_data["latitude"] = lat_val
                     telemetry_data["longitude"] = lon_val
                 telemetry_data["altitude"] = round(msg.relative_alt / 1000.0, 2)  # mm ke meter
+                # hdg: compass heading in centidegrees, 65535 = unknown
+                if getattr(msg, "hdg", 65535) != 65535:
+                    telemetry_data["yaw"] = normalize_heading(msg.hdg / 100.0)
                 if shared_context.get("flight_start_time"):
                     shared_context["max_alt"] = max(shared_context.get("max_alt", 0.0), telemetry_data["altitude"])
 
@@ -514,6 +555,9 @@ def mavlink_reader_thread(master):
 
             elif msg_type == 'VFR_HUD':
                 telemetry_data["speed"] = round(msg.groundspeed, 1)
+                # heading: 0..359 degrees (VFR_HUD uses this as compass heading)
+                if 0 <= msg.heading < 360:
+                    telemetry_data["yaw"] = normalize_heading(msg.heading)
                 if shared_context.get("flight_start_time"):
                     shared_context["speed_sum"] += telemetry_data["speed"]
                     shared_context["speed_count"] += 1
@@ -524,15 +568,54 @@ def mavlink_reader_thread(master):
             elif msg_type == 'SYS_STATUS':
                 if msg.battery_remaining != -1:
                     telemetry_data["battery"] = float(msg.battery_remaining)
+                voltage_mv = getattr(msg, "voltage_battery", 0xFFFF)
+                if 0 < voltage_mv < 0xFFFF:
+                    telemetry_data["voltage"] = round(voltage_mv / 1000.0, 2)
+                apply_battery_fallback()
+
+            elif msg_type == 'BATTERY_STATUS':
+                remaining = getattr(msg, "battery_remaining", -1)
+                if 0 <= remaining <= 100:
+                    telemetry_data["battery"] = float(remaining)
+                voltage_mv = getattr(msg, "voltage_battery", 0xFFFF)
+                if 0 < voltage_mv < 0xFFFF:
+                    telemetry_data["voltage"] = round(voltage_mv / 1000.0, 2)
+                apply_battery_fallback()
 
             elif msg_type == 'RADIO_STATUS':
-                # RSSI & SNR asli dari modul 433MHz SiK Radio
-                # rssi (0-255), noise (0-255), remrssi, remnoise
+                # Dikirim oleh modem telemetri (SiK 433MHz) atau receiver ELRS
+                # (ExpressLRS MAVLink mode, ~100Hz) langsung ke link MAVLink.
+                shared_context["last_radio_status_at"] = time.time()
                 raw_rssi = msg.rssi
-                # Estimasi dBm: (raw / 1.9) - 127
-                telemetry_data["rssi"] = int((raw_rssi / 1.9) - 127)
-                noise = msg.noise
-                telemetry_data["snr"] = round(float(raw_rssi - noise), 1)
+                raw_noise = msg.noise
+                rem_rssi = getattr(msg, "remrssi", 0)
+                rem_noise = getattr(msg, "remnoise", 0)
+
+                # ExpressLRS encoding:
+                #   rssi      = uplink Link Quality * 2.55 (0..255)
+                #   remrssi   = uplink RSSI magnitude (positive dBm)
+                #   noise     = uplink SNR (int8)
+                #   remnoise  = 0
+                if rem_noise == 0 and 0 < rem_rssi <= 130 and (raw_noise <= 40 or raw_noise >= 216):
+                    telemetry_data["rssi"] = -int(rem_rssi)
+                    snr = raw_noise - 256 if raw_noise > 127 else raw_noise
+                    telemetry_data["snr"] = float(snr)
+                    telemetry_data["lq"] = int(round(raw_rssi / 2.55))
+                else:
+                    # SiK / RFD 433MHz: rssi & noise 0..255, dBm = (raw / 1.9) - 127
+                    telemetry_data["rssi"] = int((raw_rssi / 1.9) - 127) if raw_rssi > 0 else 0
+                    telemetry_data["snr"] = round(float(raw_rssi - raw_noise) / 1.9, 1)
+                    telemetry_data["lq"] = None
+
+            elif msg_type == 'RC_CHANNELS':
+                # Fallback: ArduPilot mengirim RSSI receiver (0..254, 254 = terbaik)
+                # di RC_CHANNELS.rssi bila tidak ada RADIO_STATUS (mis. CRSF/ELRS
+                # tanpa mode MAVLink penuh). Nilai dBm adalah estimasi.
+                if time.time() - shared_context.get("last_radio_status_at", 0.0) > 3.0:
+                    rc_rssi = getattr(msg, "rssi", 0)
+                    if 0 < rc_rssi < 255:
+                        telemetry_data["rssi"] = int(round(-120 + (rc_rssi / 254.0) * 70))
+                        telemetry_data["lq"] = int(round(rc_rssi / 254.0 * 100))
 
             elif msg_type == 'COMMAND_ACK':
                 ack_map = {

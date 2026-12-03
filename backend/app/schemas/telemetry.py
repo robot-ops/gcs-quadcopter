@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 from pydantic import BaseModel
 
@@ -20,6 +21,11 @@ class TelemetryCreate(BaseModel):
 
     rssi: int
     snr: float
+
+    # Live-only extras (broadcast over WebSocket, not persisted) so the GCS can
+    # show real pack voltage and ELRS link quality.
+    voltage: Optional[float] = None
+    lq: Optional[int] = None
 
 
 class TelemetryResponse(BaseModel):

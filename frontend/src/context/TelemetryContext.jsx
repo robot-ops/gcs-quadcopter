@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useRef } from "react";
 import { getLatestTelemetry, getTelemetryHistory, uploadMissionApi, getLatestMissionApi, getFlightLogsApi, deleteFlightLogApi } from "../api/telemetryApi";
 import { connectWebSerial } from "../services/webSerialMavlink";
+import { normalizeHeading } from "../utils/heading";
 
 const TelemetryContext = createContext(null);
 
@@ -47,12 +48,20 @@ const DEFAULT_TELEMETRY = {
   roll: 0.0,
   pitch: 0.0,
   yaw: 0.0,
-  battery: 100,
+  battery: -1, // -1 = unknown until the FC reports a valid percentage
+  voltage: null,
   speed: 0.0,
-  rssi: -45,
-  snr: 15.4,
+  rssi: 0, // 0 = unknown (RSSI dBm is always negative when a link is present)
+  snr: 0.0,
+  lq: null,
   created_at: new Date().toISOString()
 };
+
+function normalizeTelemetry(tel) {
+  if (!tel || typeof tel !== "object") return tel;
+  if (!Number.isFinite(Number(tel.yaw))) return tel;
+  return { ...tel, yaw: normalizeHeading(tel.yaw) };
+}
 
 export function TelemetryProvider({ children }) {
   const [currentTelemetry, setCurrentTelemetry] = useState(DEFAULT_TELEMETRY);
@@ -91,7 +100,7 @@ export function TelemetryProvider({ children }) {
         baudRate: baud,
         onTelemetry: (patch) => {
           setCurrentTelemetry((prev) => {
-            const next = { ...prev, ...patch, created_at: new Date().toISOString() };
+            const next = normalizeTelemetry({ ...prev, ...patch, created_at: new Date().toISOString() });
             setTelemetryHistory((h) => [...h.slice(-59), next]);
             return next;
           });
@@ -161,11 +170,11 @@ export function TelemetryProvider({ children }) {
       try {
         const latest = await getLatestTelemetry(activeDroneId);
         if (latest) {
-          setCurrentTelemetry(latest);
+          setCurrentTelemetry(normalizeTelemetry(latest));
         }
         const history = await getTelemetryHistory(activeDroneId, 40);
         if (history && history.length > 0) {
-          setTelemetryHistory(history.reverse());
+          setTelemetryHistory(history.reverse().map(normalizeTelemetry));
         }
         const savedMission = await getLatestMissionApi(activeDroneId);
         if (savedMission && savedMission.waypoints && savedMission.waypoints.length > 0) {
@@ -212,12 +221,12 @@ export function TelemetryProvider({ children }) {
           try {
             const msg = JSON.parse(event.data);
             if (msg.event === "telemetry" && msg.data) {
-              const tel = {
+              const tel = normalizeTelemetry({
                 ...msg.data,
                 roll: parseFloat(((msg.data.roll || 0) + (settings.rollOffset || 0)).toFixed(1)),
                 pitch: parseFloat(((msg.data.pitch || 0) + (settings.pitchOffset || 0)).toFixed(1)),
                 created_at: msg.data.created_at || new Date().toISOString()
-              };
+              });
               setCurrentTelemetry(tel);
               setTelemetryHistory(prev => {
                 const next = [...prev, tel];
@@ -391,9 +400,12 @@ export function TelemetryProvider({ children }) {
         pitch: parseFloat(pitch.toFixed(1)),
         yaw: parseFloat(yaw.toFixed(1)),
         battery: Math.round(battery),
+        // 3S pack approximation so the demo shows a plausible voltage.
+        voltage: Number(((3.0 + (battery / 100) * 1.2) * 3).toFixed(2)),
         speed: parseFloat(speed.toFixed(2)),
         rssi: Math.round(-45 + Math.sin(angle) * 5 - (droneState === "FLYING" ? 10 : 0)),
         snr: parseFloat((15.4 + Math.cos(angle) * 2).toFixed(1)),
+        lq: Math.max(0, Math.min(100, Math.round(92 - Math.abs(Math.sin(angle)) * 12 - (droneState === "FLYING" ? 5 : 0)))),
         created_at: new Date().toISOString()
       };
 

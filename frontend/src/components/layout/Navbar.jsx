@@ -47,6 +47,7 @@ export default function Navbar() {
 
     // Get battery color
     const getBatteryColor = (level) => {
+        if (!Number.isFinite(Number(level)) || Number(level) < 0) return "text-stone-400";
         if (level < 20) return "text-red-500 fill-red-500/10";
         if (level < 50) return "text-amber-500 fill-amber-500/10";
         return "text-emerald-500 fill-emerald-500/10";
@@ -179,7 +180,9 @@ export default function Navbar() {
                             className={getBatteryColor(currentTelemetry?.battery)}
                         />
                         <span className="mono-font text-stone-700 font-bold">
-                            {currentTelemetry?.battery}%
+                            {Number.isFinite(Number(currentTelemetry?.battery)) && Number(currentTelemetry?.battery) >= 0
+                                ? `${Math.round(Number(currentTelemetry.battery))}%`
+                                : "—"}
                         </span>
                     </div>
                 </div>

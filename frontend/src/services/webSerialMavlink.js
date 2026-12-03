@@ -1,8 +1,15 @@
 // Web Serial API + MAVLink v1/v2 minimal parser for direct browser-to-Pixhawk connection.
-// ponytail: handles core telemetry messages (HEARTBEAT, SYS_STATUS, ATTITUDE, GLOBAL_POSITION_INT, VFR_HUD, RADIO_STATUS);
-// upgrade to full mavlink dialect generator if mission upload/param sync via browser is needed.
+// ponytail: handles core telemetry messages (HEARTBEAT, SYS_STATUS, BATTERY_STATUS, ATTITUDE,
+// GLOBAL_POSITION_INT, VFR_HUD, RADIO_STATUS, RC_CHANNELS); upgrade to full mavlink dialect
+// generator if mission upload/param sync via browser is needed.
+
+import { normalizeHeading } from "../utils/heading";
 
 const RAD_TO_DEG = 180 / Math.PI;
+
+// Timestamp of the last RADIO_STATUS frame; RC_CHANNELS is only used as an
+// RSSI/LQ fallback when the radio does not inject RADIO_STATUS itself.
+let lastRadioStatusAt = 0;
 
 export function isWebSerialSupported() {
   return typeof navigator !== "undefined" && "serial" in navigator;
@@ -75,6 +82,31 @@ function buildCommandLongPacket(commandId, params = [], seq = 0) {
   return packet;
 }
 
+// LiPo voltage -> percentage curve (per cell). Used only as a fallback when the
+// flight controller does not report SYS_STATUS/BATTERY_STATUS.battery_remaining.
+const LIPO_CURVE = [
+  [4.20, 100], [4.10, 90], [4.00, 80], [3.90, 70], [3.80, 60],
+  [3.70, 50], [3.60, 40], [3.50, 30], [3.40, 20], [3.30, 10],
+  [3.20, 5], [3.00, 0],
+];
+
+function estimateBatteryPercent(voltageMv) {
+  if (!voltageMv || voltageMv <= 0) return null;
+  const packV = voltageMv / 1000;
+  const cells = Math.max(1, Math.min(8, Math.round(packV / 3.85)));
+  const cellV = packV / cells;
+  if (cellV >= 4.2) return 100;
+  if (cellV <= 3.0) return 0;
+  for (let i = 0; i < LIPO_CURVE.length - 1; i++) {
+    const [v1, p1] = LIPO_CURVE[i];
+    const [v2, p2] = LIPO_CURVE[i + 1];
+    if (cellV >= v2) {
+      return Math.round(p2 + ((p1 - p2) * (cellV - v2)) / (v1 - v2));
+    }
+  }
+  return 0;
+}
+
 function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
   if (payload.byteLength < 1) return;
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -87,48 +119,108 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       onStatus?.({ armed });
       break;
     }
-    case 1: { // SYS_STATUS (battery_remaining at offset 30)
+    case 1: { // SYS_STATUS
       if (payload.byteLength < 31) break;
+      const voltageMv = view.getUint16(14, true);
       const battery = view.getInt8(30);
-      if (battery >= 0 && battery <= 100) {
-        onTelemetry?.({ battery });
+      const patch = {};
+      if (battery >= 0 && battery <= 100) patch.battery = battery;
+      if (voltageMv > 0 && voltageMv !== 0xffff) {
+        patch.voltage = Number((voltageMv / 1000).toFixed(2));
+        if (patch.battery === undefined) {
+          const estimated = estimateBatteryPercent(voltageMv);
+          if (estimated !== null) patch.battery = estimated;
+        }
       }
+      if (Object.keys(patch).length) onTelemetry?.(patch);
+      break;
+    }
+    case 147: { // BATTERY_STATUS
+      if (payload.byteLength < 36) break;
+      const patch = {};
+      let totalMv = 0;
+      for (let i = 0; i < 10; i++) {
+        const cellMv = view.getUint16(10 + i * 2, true);
+        if (cellMv > 0 && cellMv !== 0xffff) totalMv += cellMv;
+      }
+      const remaining = view.getInt8(35);
+      if (remaining >= 0 && remaining <= 100) patch.battery = remaining;
+      if (totalMv > 0) {
+        patch.voltage = Number((totalMv / 1000).toFixed(2));
+        if (patch.battery === undefined) {
+          const estimated = estimateBatteryPercent(totalMv);
+          if (estimated !== null) patch.battery = estimated;
+        }
+      }
+      if (Object.keys(patch).length) onTelemetry?.(patch);
       break;
     }
     case 30: { // ATTITUDE
       if (payload.byteLength < 16) break;
       const roll = Number((view.getFloat32(4, true) * RAD_TO_DEG).toFixed(2));
       const pitch = Number((view.getFloat32(8, true) * RAD_TO_DEG).toFixed(2));
-      const yaw = Number((view.getFloat32(12, true) * RAD_TO_DEG).toFixed(2));
+      const yaw = normalizeHeading(view.getFloat32(12, true) * RAD_TO_DEG);
       onTelemetry?.({ roll, pitch, yaw });
       break;
     }
     case 33: { // GLOBAL_POSITION_INT
-      if (payload.byteLength < 20) break;
+      if (payload.byteLength < 28) break;
       const lat = view.getInt32(4, true) / 1e7;
       const lon = view.getInt32(8, true) / 1e7;
       const alt = Number((view.getInt32(16, true) / 1000).toFixed(2));
-      if (lat !== 0 && lon !== 0) {
-        onTelemetry?.({ latitude: lat, longitude: lon, altitude: alt });
-      } else {
-        onTelemetry?.({ altitude: alt });
+      const hdg = view.getUint16(26, true);
+      const patch = { altitude: alt };
+      if (lat !== 0 || lon !== 0) {
+        patch.latitude = lat;
+        patch.longitude = lon;
       }
+      if (hdg !== 0xffff) patch.yaw = normalizeHeading(hdg / 100);
+      onTelemetry?.(patch);
       break;
     }
     case 74: { // VFR_HUD
-      if (payload.byteLength < 8) break;
+      if (payload.byteLength < 20) break;
       const speed = Number(view.getFloat32(4, true).toFixed(2));
-      onTelemetry?.({ speed });
+      const heading = view.getInt16(8, true);
+      const patch = { speed };
+      if (heading >= 0 && heading < 360) patch.yaw = normalizeHeading(heading);
+      onTelemetry?.(patch);
       break;
     }
     case 109: { // RADIO_STATUS
-      if (payload.byteLength < 6) break;
-      const rawRssi = view.getUint8(4);
-      const rawNoise = view.getUint8(5);
-      // SiK radio RSSI/noise rough dBm conversion
-      const rssi = rawRssi > 0 ? Math.round(rawRssi / 1.9 - 127) : -50;
-      const snr = Number(((rawRssi - rawNoise) / 1.9).toFixed(1));
-      onTelemetry?.({ rssi, snr });
+      if (payload.byteLength < 9) break;
+      lastRadioStatusAt = Date.now();
+      const rssiRaw = view.getUint8(4);
+      const remRssi = view.getUint8(5);
+      const noiseRaw = view.getUint8(7);
+      const remNoise = view.getUint8(8);
+
+      // ExpressLRS MAVLink mode: rssi = uplink LQ (0-255), remrssi = uplink RSSI
+      // magnitude (positive dBm), noise = uplink SNR (int8), remnoise = 0.
+      if (remNoise === 0 && remRssi > 0 && remRssi <= 130 && (noiseRaw <= 40 || noiseRaw >= 216)) {
+        const rssi = remRssi > 0 ? -remRssi : 0;
+        const snr = noiseRaw > 127 ? noiseRaw - 256 : noiseRaw;
+        const lq = Math.round(rssiRaw / 2.55);
+        onTelemetry?.({ rssi, snr, lq });
+      } else {
+        // SiK / RFD 433MHz telemetry radio.
+        const rssi = rssiRaw > 0 ? Math.round(rssiRaw / 1.9 - 127) : 0;
+        const snr = Number(((rssiRaw - noiseRaw) / 1.9).toFixed(1));
+        onTelemetry?.({ rssi, snr });
+      }
+      break;
+    }
+    case 65: { // RC_CHANNELS
+      if (payload.byteLength < 42) break;
+      // Only a fallback: ArduPilot scales receiver RSSI to 0..254 (254 = best).
+      if (Date.now() - lastRadioStatusAt < 3000) break;
+      const rcRssi = view.getUint8(41);
+      if (rcRssi > 0 && rcRssi < 255) {
+        onTelemetry?.({
+          rssi: Math.round(-120 + (rcRssi / 254) * 70),
+          lq: Math.round((rcRssi / 254) * 100),
+        });
+      }
       break;
     }
     case 77: { // COMMAND_ACK
@@ -183,7 +275,9 @@ export async function connectWebSerial({
       [10, 10], // EXTRA1 (Attitude)
       [6, 5],   // POSITION
       [11, 5],  // EXTRA2 (VFR_HUD)
-      [2, 2],   // EXTENDED_STATUS (SYS_STATUS)
+      [2, 2],   // EXTENDED_STATUS (SYS_STATUS / battery)
+      [12, 2],  // EXTRA3 (BATTERY_STATUS)
+      [3, 5],   // RC_CHANNELS (ELRS RSSI/LQ fallback)
     ];
     for (let i = 0; i < streams.length; i++) {
       await writer.write(buildRequestDataStreamPacket(streams[i][0], streams[i][1], i));

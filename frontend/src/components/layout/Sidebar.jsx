@@ -91,7 +91,11 @@ export default function Sidebar() {
                         <span className={`w-2 h-2 rounded-full pulse-dot ${droneState === "DISARMED" ? "bg-amber-400" : "bg-emerald-500"}`}></span>
                         <span className="font-medium capitalize text-stone-600">{droneState.toLowerCase()}</span>
                     </div>
-                    <span className="mono-font text-amber-600">BAT: {currentTelemetry?.battery}%</span>
+                    <span className="mono-font text-amber-600">
+                        BAT: {Number.isFinite(Number(currentTelemetry?.battery)) && Number(currentTelemetry?.battery) >= 0
+                            ? `${Math.round(Number(currentTelemetry.battery))}%`
+                            : "—"}
+                    </span>
                 </div>
             </div>
         </aside>

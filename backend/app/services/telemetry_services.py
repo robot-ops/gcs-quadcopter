@@ -59,6 +59,9 @@ class TelemetryService:
                     "rssi": telemetry.rssi,
                     "snr": telemetry.snr,
 
+                    "voltage": payload.voltage,
+                    "lq": payload.lq,
+
                     "created_at": str(
                         telemetry.created_at
                     )

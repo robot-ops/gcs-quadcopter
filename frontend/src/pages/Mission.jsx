@@ -3,15 +3,14 @@ import { useTelemetry } from "../context/TelemetryContext";
 import { MapContainer, TileLayer, Marker, Polyline, useMapEvents, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { normalizeHeading, headingDegrees } from "../utils/heading";
 import { Map, Navigation, Trash2, Play, Power, HelpCircle, X, UploadCloud, CheckCircle2 } from "lucide-react";
 
 // Fix Leaflet icons with custom SVGs to bypass Vite bundle path issues and match warm theme
 const createDroneIcon = (heading) => new L.divIcon({
-  html: `<div style="transform: rotate(${heading}deg); transition: transform 0.1s linear;" class="w-8 h-8 flex items-center justify-center bg-amber-500 text-white rounded-full shadow-lg border border-white">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5">
-            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-            <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
-            <line x1="12" y1="22.08" x2="12" y2="12"></line>
+  html: `<div style="transform: rotate(${normalizeHeading(heading)}deg); transition: transform 0.1s linear;" class="w-8 h-8 flex items-center justify-center bg-amber-500 text-white rounded-full shadow-lg border border-white">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5">
+            <path d="M12 2 21 21l-9-4.5L3 21 12 2z"></path>
           </svg>
          </div>`,
   className: "",
@@ -176,7 +175,7 @@ export default function Mission() {
                         {/* Drone Marker */}
                         <Marker 
                             position={dronePosition} 
-                            icon={createDroneIcon(currentTelemetry?.yaw || 0)}
+                            icon={createDroneIcon(headingDegrees(currentTelemetry?.yaw))}
                         />
 
                         {/* Drone Trail (actual path taken) */}

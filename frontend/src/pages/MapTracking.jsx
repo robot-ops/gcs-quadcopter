@@ -3,6 +3,7 @@ import { useTelemetry } from "../context/TelemetryContext";
 import { MapContainer, TileLayer, Marker, Polyline, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { normalizeHeading, headingDegrees } from "../utils/heading";
 import { 
   Crosshair, 
   Home, 
@@ -44,11 +45,9 @@ const createDroneIcon = (heading, droneState) => new L.divIcon({
   html: `<div class="relative w-8 h-8 flex items-center justify-center">
           ${droneState === "FLYING" || droneState === "TAKEOFF" ? 
             `<div class="absolute -inset-3 rounded-full bg-amber-500/25 animate-ping" style="animation-duration: 2s;"></div>` : ""}
-          <div style="transform: rotate(${heading}deg); transition: transform 0.1s linear;" class="w-8 h-8 flex items-center justify-center bg-amber-500 text-white rounded-full shadow-lg border border-white relative z-10">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5">
-              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-              <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
-              <line x1="12" y1="22.08" x2="12" y2="12"></line>
+          <div style="transform: rotate(${normalizeHeading(heading)}deg); transition: transform 0.1s linear;" class="w-8 h-8 flex items-center justify-center bg-amber-500 text-white rounded-full shadow-lg border border-white relative z-10">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5">
+              <path d="M12 2 21 21l-9-4.5L3 21 12 2z"></path>
             </svg>
           </div>
          </div>`,
@@ -86,6 +85,16 @@ export default function MapTracking() {
     currentTelemetry?.latitude || -6.2088,
     currentTelemetry?.longitude || 106.8456
   ];
+
+  const heading = headingDegrees(currentTelemetry?.yaw);
+  const batteryPct = Number(currentTelemetry?.battery);
+  const hasBattery = Number.isFinite(batteryPct) && batteryPct >= 0;
+  const rssi = Number(currentTelemetry?.rssi);
+  const hasLink = Number.isFinite(rssi) && rssi < 0;
+  const snr = Number(currentTelemetry?.snr);
+  const hasSnr = hasLink && Number.isFinite(snr);
+  const lq = Number(currentTelemetry?.lq);
+  const hasLq = hasLink && Number.isFinite(lq) && lq >= 0;
 
   // Dynamic trail polyline from telemetry history records
   const flightTrail = telemetryHistory
@@ -171,7 +180,7 @@ export default function MapTracking() {
           {/* Moving Drone telemetry Marker */}
           <Marker 
             position={dronePosition} 
-            icon={createDroneIcon(currentTelemetry?.yaw || 0, droneState)} 
+            icon={createDroneIcon(heading, droneState)} 
           />
 
           {/* Flight history trail path */}
@@ -273,7 +282,7 @@ export default function MapTracking() {
             <div className="flex justify-between items-center border-b border-white/5 pb-1.5">
               <span className="text-stone-400 font-medium">Heading (Yaw):</span>
               <span className="font-mono font-bold text-amber-400">
-                {Math.round(currentTelemetry?.yaw || 0)}°
+                {heading}°
               </span>
             </div>
 
@@ -282,24 +291,26 @@ export default function MapTracking() {
               <div className="flex justify-between items-center mb-1">
                 <span className="text-stone-400 font-medium flex items-center gap-1"><Battery size={13} /> Battery:</span>
                 <span className={`font-mono font-bold ${
-                  (currentTelemetry?.battery || 0) < 20 ? "text-rose-400" : "text-emerald-400"
-                }`}>{currentTelemetry?.battery || 0}%</span>
+                  !hasBattery ? "text-stone-400" : batteryPct < 20 ? "text-rose-400" : "text-emerald-400"
+                }`}>{hasBattery ? `${Math.round(batteryPct)}%` : "—"}</span>
               </div>
               <div className="w-full bg-white/10 rounded-full h-1.5 overflow-hidden">
                 <div 
                   className={`h-full transition-all duration-300 ${
-                    (currentTelemetry?.battery || 0) < 20 ? "bg-rose-500 animate-pulse" : "bg-emerald-500"
+                    !hasBattery ? "bg-stone-500" : batteryPct < 20 ? "bg-rose-500 animate-pulse" : "bg-emerald-500"
                   }`}
-                  style={{ width: `${currentTelemetry?.battery || 0}%` }}
+                  style={{ width: `${hasBattery ? Math.max(0, Math.min(100, batteryPct)) : 0}%` }}
                 ></div>
               </div>
             </div>
 
-            {/* LoRa details */}
+            {/* ELRS link details */}
             <div className="flex justify-between items-center pb-1">
               <span className="text-stone-400 font-medium flex items-center gap-1"><Radio size={13} /> ELRS Link:</span>
               <span className="font-mono text-stone-300">
-                {currentTelemetry?.rssi || 0} dBm / {(currentTelemetry?.snr || 0).toFixed(1)} dB
+                {hasLink
+                  ? `${Math.round(rssi)} dBm${hasSnr ? ` / ${snr.toFixed(1)} dB` : ""}${hasLq ? ` / LQ ${Math.round(lq)}%` : ""}`
+                  : "—"}
               </span>
             </div>
           </div>

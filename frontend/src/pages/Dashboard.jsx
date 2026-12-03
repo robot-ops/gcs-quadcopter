@@ -7,26 +7,28 @@ import GPSCard from "../components/cards/GPSCard";
 import LoRaSignalCard from "../components/cards/LoRaSignalCard";
 import SpeedCard from "../components/cards/SpeedCard";
 import DroneTwin from "../components/DroneTwin";
+import { normalizeHeading, headingDegrees } from "../utils/heading";
 import { Terminal, Cpu } from "lucide-react";
 
 export default function Dashboard() {
     const { currentTelemetry, droneState, eventLogs, addEventLog, settings } = useTelemetry();
     const [activeView, setActiveView] = useState("3d");
+    const heading = headingDegrees(currentTelemetry?.yaw);
 
     // Reactively add logs based on telemetry change
     useEffect(() => {
         if (!currentTelemetry) return;
 
-        // Battery warnings
+        // Battery warnings (ignore -1/unknown sentinel)
         const batLimit = settings?.batteryThreshold ?? 20;
-        if (currentTelemetry.battery < batLimit) {
+        if (currentTelemetry.battery >= 0 && currentTelemetry.battery < batLimit) {
             addEventLog(`Battery Critical: ${currentTelemetry.battery}% (< ${batLimit}%)`, "warn");
         }
 
-        // RF Link Lost / Restored detection
+        // RF Link Lost / Restored detection (RSSI is a negative dBm value; 0 = unknown)
         const rssi = currentTelemetry.rssi;
         const rssiLimit = settings?.rssiThreshold ?? -90;
-        if (rssi === 0 || rssi <= rssiLimit) {
+        if (rssi < 0 && rssi <= rssiLimit) {
             addEventLog(`RF Link Weak/Lost: RSSI ${rssi} dBm (Threshold: ${rssiLimit} dBm)`, "warn");
         }
     }, [currentTelemetry?.battery, currentTelemetry?.rssi, settings?.batteryThreshold, settings?.rssiThreshold]);
@@ -60,9 +62,9 @@ export default function Dashboard() {
             {/* Telemetry Card Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                 <AltitudeCard altitude={currentTelemetry?.altitude} />
-                <BatteryCard battery={currentTelemetry?.battery} />
+                <BatteryCard battery={currentTelemetry?.battery} voltage={currentTelemetry?.voltage} />
                 <GPSCard latitude={currentTelemetry?.latitude} longitude={currentTelemetry?.longitude} />
-                <LoRaSignalCard rssi={currentTelemetry?.rssi} snr={currentTelemetry?.snr} />
+                <LoRaSignalCard rssi={currentTelemetry?.rssi} snr={currentTelemetry?.snr} lq={currentTelemetry?.lq} />
                 <SpeedCard speed={currentTelemetry?.speed} />
             </div>
 
@@ -172,11 +174,11 @@ export default function Dashboard() {
 
                     {/* Rotating Compass ring */}
                     <div className="relative w-48 h-48 rounded-full border-4 border-amber-500/20 bg-stone-50 overflow-hidden shadow-inner flex items-center justify-center">
-                        {/* Heading dial rotated by -yaw */}
+                        {/* Heading dial rotated by -heading */}
                         <div 
                             className="absolute w-44 h-44 rounded-full border border-dashed border-stone-300 flex items-center justify-center transition-transform duration-100 ease-out"
                             style={{
-                                transform: `rotate(${-currentTelemetry?.yaw}deg)`
+                                transform: `rotate(${-normalizeHeading(currentTelemetry?.yaw)}deg)`
                             }}
                         >
                             <span className="absolute top-2 font-black text-sm text-amber-600">N</span>
@@ -200,7 +202,7 @@ export default function Dashboard() {
                         {/* Numerical value in the center */}
                         <div className="absolute w-14 h-14 bg-white/95 rounded-full border border-amber-500/10 shadow flex flex-col items-center justify-center">
                             <span className="text-[9px] uppercase font-bold text-stone-400 display-font">Heading</span>
-                            <span className="mono-font text-xs font-extrabold text-stone-800">{Math.round(currentTelemetry?.yaw || 0)}°</span>
+                            <span className="mono-font text-xs font-extrabold text-stone-800">{heading}°</span>
                         </div>
                     </div>
 

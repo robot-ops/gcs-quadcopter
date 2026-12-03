@@ -4,6 +4,16 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Loader2 } from "lucide-react";
+import { normalizeHeading } from "../utils/heading";
+
+// The drone.glb model is built nose-first along +X (gimbal/camera at +X,
+// left/right halves mirrored across the Z=0 plane). In the Three.js scene we
+// treat world -Z as north and +X as east, so a 0° heading needs the model
+// rotated +90° around Y to point the nose north.
+const MODEL_NOSE_OFFSET = Math.PI / 2;
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
 
 export default function DroneTwin() {
   const { currentTelemetry, droneState } = useTelemetry();
@@ -19,13 +29,19 @@ export default function DroneTwin() {
   useEffect(() => {
     if (!droneGroupRef.current) return;
 
-    // The GLB visual uses the opposite sign convention from MAVLink attitude values.
-    const rollRad = -(currentTelemetry?.roll || 0) * (Math.PI / 180);
-    const pitchRad = -(currentTelemetry?.pitch || 0) * (Math.PI / 180);
-    const yawRad = -(currentTelemetry?.yaw || 0) * (Math.PI / 180);
+    // Body axes for this model: +X = nose, +Y = up, +Z = right.
+    // Yaw (compass heading) is applied around world Y, pitch around the body
+    // lateral axis (+Z) and roll around the longitudinal axis (+X).
+    const rollRad = (currentTelemetry?.roll || 0) * (Math.PI / 180);
+    const pitchRad = (currentTelemetry?.pitch || 0) * (Math.PI / 180);
+    const yawRad = normalizeHeading(currentTelemetry?.yaw) * (Math.PI / 180);
 
-    // Apply rotation
-    droneGroupRef.current.rotation.set(pitchRad, yawRad, rollRad);
+    const qYaw = new THREE.Quaternion().setFromAxisAngle(Y_AXIS, MODEL_NOSE_OFFSET - yawRad);
+    const qPitch = new THREE.Quaternion().setFromAxisAngle(Z_AXIS, pitchRad);
+    const qRoll = new THREE.Quaternion().setFromAxisAngle(X_AXIS, rollRad);
+
+    // Roll first, then pitch, then yaw (world-relative heading last).
+    droneGroupRef.current.quaternion.copy(qYaw).multiply(qPitch).multiply(qRoll);
   }, [currentTelemetry?.roll, currentTelemetry?.pitch, currentTelemetry?.yaw]);
 
   // Synchronize Altitude position mapping
