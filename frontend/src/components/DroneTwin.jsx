@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Loader2 } from "lucide-react";
-import { normalizeHeading } from "../utils/heading";
+import { normalizeHeading, headingDegrees } from "../utils/heading";
 
 // The drone.glb model is built nose-first along +X (gimbal/camera at +X,
 // left/right halves mirrored across the Z=0 plane). In the Three.js scene we
@@ -24,6 +24,7 @@ export default function DroneTwin() {
   const droneGroupRef = useRef(new THREE.Group());
   const propellersRef = useRef([]);
   const targetYRef = useRef(-0.8);
+  const northNeedleRef = useRef(null);
 
   // Synchronize Roll, Pitch, Yaw rotation in degrees -> radians
   useEffect(() => {
@@ -101,8 +102,6 @@ export default function DroneTwin() {
     const gridHelper = new THREE.GridHelper(10, 12, 0xd97706, 0xe7e5e4);
     gridHelper.position.y = -0.8;
     scene.add(gridHelper);
-
-
 
     // Shadow catcher invisible plane
     const planeGeom = new THREE.PlaneGeometry(10, 10);
@@ -362,7 +361,15 @@ export default function DroneTwin() {
       const currentY = droneGroup.position.y;
       droneGroup.position.y += (targetYRef.current - currentY) * 0.08;
 
-
+      // Project world north (0, 0, -1) onto the camera plane so the compass
+      // badge keeps pointing at the real north while the operator orbits.
+      camera.updateMatrixWorld();
+      const camRightZ = camera.matrixWorld.elements[2];
+      const camUpZ = camera.matrixWorld.elements[6];
+      const northAngle = Math.atan2(-camRightZ, -camUpZ) * (180 / Math.PI);
+      if (northNeedleRef.current) {
+        northNeedleRef.current.style.transform = `rotate(${northAngle.toFixed(1)}deg)`;
+      }
 
       controls.update();
       renderer.render(scene, camera);
@@ -395,6 +402,24 @@ export default function DroneTwin() {
 
   return (
     <div className="w-full h-full relative flex items-center justify-center bg-radial from-amber-500/5 to-transparent rounded-xl overflow-hidden">
+      {/* Live heading readout so the 3D twin can be checked against the compass. */}
+      <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 rounded-lg bg-white/85 backdrop-blur px-2 py-1 border border-amber-500/20 shadow-sm pointer-events-none">
+        <span className="text-[9px] font-bold uppercase tracking-widest text-stone-500 display-font">HDG</span>
+        <span className="mono-font text-[11px] font-extrabold text-stone-800">{headingDegrees(currentTelemetry?.yaw)}°</span>
+      </div>
+      {/* World-fixed north indicator. The needle tracks real north on screen
+          while the operator orbits the twin, so the 3D view always has a
+          reference for which way the aircraft is actually pointing. */}
+      <div className="absolute bottom-2 left-2 z-10 flex items-center gap-1.5 rounded-full bg-white/85 backdrop-blur pl-1 pr-2 py-1 border border-amber-500/25 shadow-sm pointer-events-none">
+        <div className="relative w-7 h-7 rounded-full border border-amber-500/30 flex items-center justify-center">
+          <div ref={northNeedleRef} className="absolute inset-0 flex items-start justify-center pt-0.5 will-change-transform">
+            <svg width="8" height="12" viewBox="0 0 10 14" aria-hidden="true">
+              <path d="M5 0 L9.5 13 L5 10.2 L0.5 13 Z" fill="#f59e0b" />
+            </svg>
+          </div>
+        </div>
+        <span className="text-[9px] font-bold uppercase tracking-widest text-stone-500 display-font">N</span>
+      </div>
       {modelLoading && (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-white/20 z-10">
           <Loader2 className="animate-spin text-amber-500 mb-2" size={32} />

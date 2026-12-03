@@ -102,7 +102,8 @@ export default function Dashboard() {
                                 
                                 {/* Sky & Ground boundary: pitch moves the horizon,
                                     roll tilts it opposite to the bank (right bank =
-                                    horizon rotates counter-clockwise). */}
+                                    right wing down, so the horizon's right side rises).
+                                    That is the same physical attitude the 3D twin shows. */}
                                 <div 
                                     className="absolute w-72 h-72 flex flex-col transition-transform duration-100 ease-out"
                                     style={{

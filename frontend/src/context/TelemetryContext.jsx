@@ -81,6 +81,19 @@ export function TelemetryProvider({ children }) {
   const socketRef = useRef(null);
   const simulatedTimerRef = useRef(null);
   const serialConnRef = useRef(null);
+  // The simulator effect re-runs whenever the flight state changes, so keep the
+  // simulated position/attitude in a ref; otherwise the drone teleports home.
+  const simStateRef = useRef({
+    lat: DEFAULT_TELEMETRY.latitude,
+    lng: DEFAULT_TELEMETRY.longitude,
+    alt: 0,
+    battery: 100,
+    speed: 0,
+    yaw: 0,
+    roll: 0,
+    pitch: 0,
+    angle: 0,
+  });
   const [isSerialConnected, setIsSerialConnected] = useState(false);
   const [serialBaudRate, setSerialBaudRate] = useState(57600);
   const [missionUploadStatus, setMissionUploadStatus] = useState("idle");
@@ -320,92 +333,105 @@ export function TelemetryProvider({ children }) {
       return;
     }
 
-    let lat = DEFAULT_TELEMETRY.latitude;
-    let lng = DEFAULT_TELEMETRY.longitude;
-    let alt = 0.0;
-    let battery = 100;
-    let speed = 0.0;
-    let angle = 0;
+    const sim = simStateRef.current;
 
     simulatedTimerRef.current = setInterval(() => {
       // Simulate according to drone state
       if (droneState === "DISARMED") {
-        alt = Math.max(0, alt - 1.0);
-        speed = Math.max(0, speed - 0.5);
-        if (battery < 100) battery = Math.min(100, battery + 0.1); // charging on ground
+        sim.alt = Math.max(0, sim.alt - 1.0);
+        sim.speed = Math.max(0, sim.speed - 0.5);
+        sim.roll = 0;
+        sim.pitch = 0;
+        if (sim.battery < 100) sim.battery = Math.min(100, sim.battery + 0.1); // charging on ground
       } else if (droneState === "ARMED") {
-        alt = Math.max(0, alt - 1.0);
-        speed = 0.0;
-        battery = Math.max(0, battery - 0.005);
+        sim.alt = Math.max(0, sim.alt - 1.0);
+        sim.speed = 0.0;
+        sim.roll = 0;
+        sim.pitch = 0;
+        sim.battery = Math.max(0, sim.battery - 0.005);
       } else if (droneState === "TAKEOFF") {
-        speed = 1.2;
+        sim.speed = 1.2;
         const firstWpAlt = waypoints[0]?.alt || 15.0;
-        alt = Math.min(firstWpAlt, alt + 0.8);
-        battery = Math.max(0, battery - 0.05);
-        if (alt >= firstWpAlt) {
+        sim.alt = Math.min(firstWpAlt, sim.alt + 0.8);
+        sim.pitch = 6.0; // nose up while climbing
+        sim.roll = 0;
+        sim.battery = Math.max(0, sim.battery - 0.05);
+        if (sim.alt >= firstWpAlt) {
           setDroneState("FLYING");
         }
       } else if (droneState === "FLYING") {
-        battery = Math.max(0, battery - 0.03);
-        if (battery <= 10) {
+        sim.battery = Math.max(0, sim.battery - 0.03);
+        if (sim.battery <= 10) {
           setDroneState("LANDING");
         }
-        
-        // Fly towards target waypoint
+
+        // Fly towards the active waypoint with the nose pointed along the actual
+        // ground track and banking into turns. Previously the yaw just spun and
+        // roll/pitch were unrelated sine waves, so the compass, map icon and 3D
+        // twin never agreed with each other.
         const target = waypoints[targetWaypointIndex];
         if (target) {
           const targetAlt = target.alt || 15.0;
-          if (alt < targetAlt) alt = Math.min(targetAlt, alt + 0.5);
-          else if (alt > targetAlt) alt = Math.max(targetAlt, alt - 0.5);
+          const altError = targetAlt - sim.alt;
+          sim.pitch = Math.max(-12, Math.min(12, altError * 1.5));
+          sim.alt = Math.max(0, Math.min(targetAlt, sim.alt + Math.max(-0.5, Math.min(0.5, altError))));
 
-          const dLat = target.lat - lat;
-          const dLng = target.lng - lng;
+          const dLat = target.lat - sim.lat;
+          const dLng = target.lng - sim.lng;
           const distance = Math.sqrt(dLat * dLat + dLng * dLng);
-          
+
           if (distance < 0.0002) {
             // Target reached, switch to next waypoint
             setTargetWaypointIndex(prev => (prev + 1) % waypoints.length);
           } else {
-            speed = 5.4 + Math.sin(angle) * 0.5;
-            // Heading angle to target
-            const heading = Math.atan2(dLng, dLat);
+            const desiredHeading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
+            // Shortest turn towards the target, limited to a realistic rate.
+            let turn = ((desiredHeading - sim.yaw + 540) % 360) - 180;
+            turn = Math.max(-10, Math.min(10, turn));
+            sim.yaw = (sim.yaw + turn + 360) % 360;
+            // Right turn (positive turn rate) = right bank (positive roll).
+            sim.roll = Math.max(-22, Math.min(22, turn * 2.2));
+            sim.speed = 5.4;
+
             const moveStep = 0.0001; // simulated step
-            lat += Math.cos(heading) * moveStep;
-            lng += Math.sin(heading) * moveStep;
+            sim.lat += Math.cos(desiredHeading * Math.PI / 180) * moveStep;
+            sim.lng += Math.sin(desiredHeading * Math.PI / 180) * moveStep;
           }
         } else {
-          alt = 15.0 + Math.sin(angle * 2) * 1.5;
+          sim.alt = 15.0 + Math.sin(sim.angle * 2) * 1.5;
+          sim.roll = 0;
+          sim.pitch = 0;
         }
       } else if (droneState === "LANDING") {
-        speed = Math.max(1.0, speed - 0.4);
-        alt = Math.max(0.0, alt - 0.5);
-        battery = Math.max(0, battery - 0.02);
-        if (alt <= 0.0) {
-          alt = 0.0;
+        sim.speed = Math.max(1.0, sim.speed - 0.4);
+        sim.alt = Math.max(0.0, sim.alt - 0.5);
+        sim.roll = 0;
+        sim.pitch = -5.0; // nose down while descending
+        sim.battery = Math.max(0, sim.battery - 0.02);
+        if (sim.alt <= 0.0) {
+          sim.alt = 0.0;
+          sim.pitch = 0;
           setDroneState("DISARMED");
         }
       }
 
-      angle += 0.05;
-      const roll = droneState === "FLYING" ? Math.sin(angle) * 12.0 : 0.0;
-      const pitch = droneState === "FLYING" ? Math.cos(angle * 1.5) * 8.0 : 0.0;
-      const yaw = (angle * 20.0) % 360;
+      sim.angle += 0.05;
 
       const simTelemetry = {
         drone_id: activeDroneId,
-        latitude: lat,
-        longitude: lng,
-        altitude: parseFloat(alt.toFixed(2)),
-        roll: parseFloat(roll.toFixed(1)),
-        pitch: parseFloat(pitch.toFixed(1)),
-        yaw: parseFloat(yaw.toFixed(1)),
-        battery: Math.round(battery),
+        latitude: sim.lat,
+        longitude: sim.lng,
+        altitude: parseFloat(sim.alt.toFixed(2)),
+        roll: parseFloat(sim.roll.toFixed(1)),
+        pitch: parseFloat(sim.pitch.toFixed(1)),
+        yaw: parseFloat(sim.yaw.toFixed(1)),
+        battery: Math.round(sim.battery),
         // 3S pack approximation so the demo shows a plausible voltage.
-        voltage: Number(((3.0 + (battery / 100) * 1.2) * 3).toFixed(2)),
-        speed: parseFloat(speed.toFixed(2)),
-        rssi: Math.round(-45 + Math.sin(angle) * 5 - (droneState === "FLYING" ? 10 : 0)),
-        snr: parseFloat((15.4 + Math.cos(angle) * 2).toFixed(1)),
-        lq: Math.max(0, Math.min(100, Math.round(92 - Math.abs(Math.sin(angle)) * 12 - (droneState === "FLYING" ? 5 : 0)))),
+        voltage: Number(((3.0 + (sim.battery / 100) * 1.2) * 3).toFixed(2)),
+        speed: parseFloat(sim.speed.toFixed(2)),
+        rssi: Math.round(-45 + Math.sin(sim.angle) * 5 - (droneState === "FLYING" ? 10 : 0)),
+        snr: parseFloat((15.4 + Math.cos(sim.angle) * 2).toFixed(1)),
+        lq: Math.max(0, Math.min(100, Math.round(92 - Math.abs(Math.sin(sim.angle)) * 12 - (droneState === "FLYING" ? 5 : 0)))),
         created_at: new Date().toISOString()
       };
 
