@@ -100,39 +100,41 @@ export default function Dashboard() {
                             {/* The artificial horizon sphere container */}
                             <div className="relative w-48 h-48 rounded-full border-4 border-amber-500/20 bg-stone-100 overflow-hidden shadow-inner flex items-center justify-center">
                                 
-                                {/* Sky & Ground boundary, translated by pitch and rotated by roll */}
+                                {/* Sky & Ground boundary: pitch moves the horizon,
+                                    roll tilts it opposite to the bank (right bank =
+                                    horizon rotates counter-clockwise). */}
                                 <div 
                                     className="absolute w-72 h-72 flex flex-col transition-transform duration-100 ease-out"
                                     style={{
-                                        transform: `translateY(${currentTelemetry?.pitch * 1.5}px) rotate(${currentTelemetry?.roll}deg)`
+                                        transform: `translateY(${(currentTelemetry?.pitch || 0) * 1.5}px) rotate(${-(currentTelemetry?.roll || 0)}deg)`
                                     }}
                                 >
-                                    {/* Sky */}
+                                    {/* Sky (above horizon = positive pitch) */}
                                     <div className="w-full h-1/2 bg-sky-400 flex flex-col justify-end items-center pb-2 border-b border-white/40">
                                         {/* Pitch tick marks */}
                                         <div className="space-y-4 text-[9px] font-bold text-white/70 font-mono">
                                             <div className="w-10 border-t border-white/60 text-center relative pt-1">
-                                                <span className="absolute -left-4 top-0">-20</span>
-                                                <span className="absolute -right-4 top-0">-20</span>
+                                                <span className="absolute -left-4 top-0">+20</span>
+                                                <span className="absolute -right-4 top-0">+20</span>
                                             </div>
                                             <div className="w-6 border-t border-white/60 text-center"></div>
+                                            <div className="w-10 border-t border-white/60 text-center relative pt-1">
+                                                <span className="absolute -left-4 top-0">+10</span>
+                                                <span className="absolute -right-4 top-0">+10</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    {/* Ground (below horizon = negative pitch) */}
+                                    <div className="w-full h-1/2 bg-amber-700/90 flex flex-col justify-start items-center pt-2">
+                                        <div className="space-y-4 text-[9px] font-bold text-white/70 font-mono">
                                             <div className="w-10 border-t border-white/60 text-center relative pt-1">
                                                 <span className="absolute -left-4 top-0">-10</span>
                                                 <span className="absolute -right-4 top-0">-10</span>
                                             </div>
-                                        </div>
-                                    </div>
-                                    {/* Ground */}
-                                    <div className="w-full h-1/2 bg-amber-700/90 flex flex-col justify-start items-center pt-2">
-                                        <div className="space-y-4 text-[9px] font-bold text-white/70 font-mono">
-                                            <div className="w-10 border-t border-white/60 text-center relative pt-1">
-                                                <span className="absolute -left-4 top-0">10</span>
-                                                <span className="absolute -right-4 top-0">10</span>
-                                            </div>
                                             <div className="w-6 border-t border-white/60 text-center"></div>
                                             <div className="w-10 border-t border-white/60 text-center relative pt-1">
-                                                <span className="absolute -left-4 top-0">20</span>
-                                                <span className="absolute -right-4 top-0">20</span>
+                                                <span className="absolute -left-4 top-0">-20</span>
+                                                <span className="absolute -right-4 top-0">-20</span>
                                             </div>
                                         </div>
                                     </div>
@@ -181,10 +183,11 @@ export default function Dashboard() {
                                 transform: `rotate(${-normalizeHeading(currentTelemetry?.yaw)}deg)`
                             }}
                         >
-                            <span className="absolute top-2 font-black text-sm text-amber-600">N</span>
-                            <span className="absolute right-2 font-black text-sm text-stone-800">E</span>
-                            <span className="absolute bottom-2 font-black text-sm text-stone-800">S</span>
-                            <span className="absolute left-2 font-black text-sm text-stone-800">W</span>
+                            {/* N/E/S/W stay upright while the card rotates */}
+                            <span className="absolute top-2 font-black text-sm text-amber-600 transition-transform duration-100" style={{ transform: `rotate(${heading}deg)` }}>N</span>
+                            <span className="absolute right-2 font-black text-sm text-stone-800 transition-transform duration-100" style={{ transform: `rotate(${heading}deg)` }}>E</span>
+                            <span className="absolute bottom-2 font-black text-sm text-stone-800 transition-transform duration-100" style={{ transform: `rotate(${heading}deg)` }}>S</span>
+                            <span className="absolute left-2 font-black text-sm text-stone-800 transition-transform duration-100" style={{ transform: `rotate(${heading}deg)` }}>W</span>
 
                             {/* Degree increments */}
                             <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-40">
