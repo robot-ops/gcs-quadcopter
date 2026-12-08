@@ -70,6 +70,9 @@ Dikirim oleh antarmuka GCS ketika operator menekan tombol aksi penerbangan. Serv
   * `START_MISSION` / `AUTO`: Memulai misi terbang otonom mengikuti daftar waypoint di Pixhawk.
   * `CALIBRATE_GYRO`: Memicu kalibrasi gyroscope dan barometer Pixhawk.
   * `STABILIZE` / `ALT_HOLD` / `LOITER` / `POSHOLD` / `GUIDED`: Mengganti flight mode ArduCopter secara langsung.
+  * `TAKEOVER` / `FORCE_MANUAL` / `MANUAL`: **Emergency takeover** — memaksa keluar dari `AUTO` ke `LOITER` sehingga stik RC / kendali manual aktif kembali. Lihat catatan di bawah.
+
+> **Catatan RC Override (penting):** Di ArduCopter mode `AUTO` (misinya Mission Planner), input *roll, pitch, dan throttle* dari RC **diabaikan oleh autopilot** — hanya *yaw* yang bisa ditimpa stik. Satu-satunya cara mengambil alih adalah **mengubah flight mode** (saklar FLTMODE_CH di RC, atau perintah `TAKEOVER`/`LOITER` dari GCS). Karena itu bridge memantau `FLTMODE_CH`, `FLTMODE1..6`, dan PWM `RC_CHANNELS` untuk membuktikan saklar RC benar-benar sampai ke FC, serta memverifikasi apakah perubahan mode diterima (mode bisa ditolak bila GPS belum 3D fix).
 
 #### Event: `"upload_mission"`
 Dikirim oleh Web GCS ketika operator menekan tombol **Upload Mission** pada Mission Planner untuk mengunggah titik-titik waypoint ke EEPROM Pixhawk.

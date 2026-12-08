@@ -4,7 +4,7 @@ import { MapContainer, TileLayer, Marker, Polyline, useMapEvents, useMap } from 
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { normalizeHeading, headingDegrees } from "../utils/heading";
-import { Map, Navigation, Trash2, Play, Power, HelpCircle, X, UploadCloud, CheckCircle2 } from "lucide-react";
+import { Map, Navigation, Trash2, Play, Power, HelpCircle, X, UploadCloud, CheckCircle2, Hand } from "lucide-react";
 
 // Fix Leaflet icons with custom SVGs to bypass Vite bundle path issues and match warm theme
 const createDroneIcon = (heading) => new L.divIcon({
@@ -124,13 +124,23 @@ export default function Mission() {
                             missionUploadStatus === "error" ? "Upload failed - retry" : "Upload to Pixhawk"}
                     </button>
                     {isAirborne ? (
-                        <button
-                            onClick={() => commandDrone("RTL")}
-                            className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider bg-rose-500 hover:bg-rose-600 border-rose-500/25"
-                        >
-                            <Navigation size={14} />
-                            Abort / RTL
-                        </button>
+                        <div className="flex items-center gap-2">
+                            <button
+                                onClick={() => commandDrone("TAKEOVER")}
+                                title="Keluar dari AUTO ke LOITER supaya stik RC / kendali manual langsung aktif"
+                                className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider bg-amber-500 hover:bg-amber-600 border-amber-500/25"
+                            >
+                                <Hand size={14} />
+                                Takeover
+                            </button>
+                            <button
+                                onClick={() => commandDrone("RTL")}
+                                className="glass-btn flex items-center gap-1.5 px-3 py-2 cursor-pointer text-xs font-semibold display-font uppercase tracking-wider bg-rose-500 hover:bg-rose-600 border-rose-500/25"
+                            >
+                                <Navigation size={14} />
+                                Abort / RTL
+                            </button>
+                        </div>
                     ) : droneState === "DISARMED" ? (
                         <button
                             onClick={() => commandDrone("ARM")}

@@ -46,7 +46,16 @@ shared_context = {
     "gps_fix": 0,
     "gps_sats": 0,
     "gps_hdop": 99.9,
-    "last_radio_status_at": 0.0
+    "last_radio_status_at": 0.0,
+    # --- RC / flight-mode-switch diagnostics ---
+    # The physical RC is the emergency override path, but ArduCopter only hands
+    # control back when the FLIGHT MODE SWITCH moves (sticks are ignored in
+    # AUTO). These fields let the bridge prove whether that switch reaches the FC.
+    "mode_switch_ch": 5,      # FLTMODE_CH (ArduCopter default: channel 5)
+    "mode_slots": {},         # slot 1..6 -> ArduCopter mode id (FLTMODE1..6)
+    "rc_modeswitch_pwm": None,
+    "rc_last_seen": 0.0,
+    "mode_request": None      # pending mode change, used to verify it took effect
 }
 
 # Queue untuk mengirim event log ke frontend lewat WebSocket
@@ -54,8 +63,29 @@ ws_outgoing_queue = []
 ws_queue_lock = threading.Lock()
 
 def normalize_heading(degrees):
-    """MAVLink yaw is -180..180; compass headings must be 0..360."""
-    return round(float(degrees) % 360.0, 1)
+    """MAVLink yaw is -180..180; compass headings must be 0..359.9."""
+    val = round(float(degrees) % 360.0, 1)
+    return 0.0 if val >= 360.0 else val
+
+# ArduCopter splits the flight-mode switch PWM into 6 slots (FLTMODE1..6).
+RC_MODE_SWITCH_WINDOWS = ((1231, 1), (1361, 2), (1491, 3), (1621, 4), (1749, 5))
+
+def rc_mode_slot(pwm):
+    """Map a flight-mode switch PWM value (µs) to ArduCopter's slot 1..6."""
+    for upper, slot in RC_MODE_SWITCH_WINDOWS:
+        if pwm <= upper:
+            return slot
+    return 6
+
+def mode_name_for_id(master, mode_id):
+    """Resolve an ArduCopter custom_mode id to its name (STABILIZE, LOITER, ...)."""
+    try:
+        for name, mid in (master.mode_mapping() or {}).items():
+            if mid == mode_id:
+                return name
+    except Exception:
+        pass
+    return f"MODE_{mode_id}"
 
 # LiPo per-cell voltage -> percentage, used only when the flight controller
 # reports a pack voltage but no battery_remaining (common with analog PMs).
@@ -163,19 +193,35 @@ def request_message_streams(master):
     except Exception as e:
         print(f"[!] Gagal request data stream: {e}")
 
+def request_param(master, name):
+    """Read one parameter from the FC (used to learn FLTMODE_CH / FLTMODE1..6)."""
+    try:
+        master.mav.param_request_read_send(
+            master.target_system,
+            master.target_component,
+            name.encode("utf-8"),
+            -1
+        )
+    except Exception as e:
+        print(f"[!] Gagal minta parameter {name}: {e}")
+
 def set_arducopter_mode(master, mode_name):
     """Ganti flight mode ArduCopter (STABILIZE, ALT_HOLD, LOITER, LAND, RTL, dll)."""
     mode_map = master.mode_mapping()
     if not mode_map or mode_name not in mode_map:
         print(f"[!] Mode {mode_name} tidak ditemukan dalam mapping mode ArduCopter.")
-        return
+        return False
     mode_id = mode_map[mode_name]
     master.mav.set_mode_send(
         master.target_system,
         mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
         mode_id
     )
+    # Verify from HEARTBEAT after a few seconds; a rejected mode change (no 3D
+    # fix, PreArm, AUTO still latched) is the #1 reason "RC tidak bisa menimpa".
+    shared_context["mode_request"] = {"name": mode_name, "at": time.monotonic()}
     print(f"[+] Flight mode diubah ke: {mode_name} (ID: {mode_id})")
+    return True
 
 def set_pixhawk_param(master, param_name: str, param_value: float, param_type=mavutil.mavlink.MAV_PARAM_TYPE_INT8):
     """Ubah parameter di Pixhawk via MAVLink."""
@@ -223,7 +269,16 @@ def arm_disarm(master, arm: bool, force: bool = True):
         0, 0, 0, 0, 0
     )
     print(f"[+] Command {'ARM (Force=21196)' if arm else 'DISARM'} dikirim ke Pixhawk.")
-
+    if force and arm:
+        # The 21196 magic code bypasses every PreArm check — including
+        # "RC not calibrated" / "no RC receiver". Tell the operator, so a dead RC
+        # link is never mistaken for a working emergency override.
+        queue_web_log(
+            "[GCS] ARM dikirim FORCE (21196): PreArm check dilewati, "
+            "termasuk cek kalibrasi/sinyal RC. Pastikan RC benar-benar aktif.",
+            "warn",
+            "ARMED"
+        )
 def start_mission_upload(master, waypoints):
     """
     Memulai protokol MAVLink Mission Upload secara asynchronous.
@@ -333,8 +388,21 @@ def execute_command(master, cmd):
         set_arducopter_mode(master, "LAND")
     elif cmd in ("RTL", "RTH"):
         set_arducopter_mode(master, "RTL")
-    elif cmd in ("STABILIZE", "LOITER", "ALT_HOLD", "POSHOLD", "GUIDED"):
-        set_arducopter_mode(master, cmd)
+    elif cmd in ("TAKEOVER", "FORCE_MANUAL", "MANUAL", "LOITER", "ALT_HOLD", "STABILIZE", "POSHOLD", "GUIDED"):
+        # Emergency takeover path. In ArduCopter AUTO the roll/pitch/throttle
+        # sticks are ignored by design, so the ONLY way to force control is to
+        # leave AUTO first; after that the RC sticks (or RC_CHANNELS_OVERRIDE)
+        # drive the aircraft. LOITER keeps altitude+position, ALT_HOLD/STABILIZE
+        # are the fallback when GPS is degraded.
+        target_mode = "LOITER" if cmd in ("TAKEOVER", "FORCE_MANUAL", "MANUAL") else cmd
+        set_arducopter_mode(master, target_mode)
+        if target_mode != "GUIDED":
+            queue_web_log(
+                f"[GCS] EMERGENCY TAKEOVER -> {target_mode}. AUTO dibatalkan, "
+                f"kendali manual (stik RC) aktif.",
+                "warn",
+                "FLYING"
+            )
     else:
         print(f"[!] Command tidak dikenal: {cmd}")
 
@@ -398,6 +466,41 @@ def mavlink_reader_thread(master):
                     "[PIXHAWK] Mission upload timed out waiting for a MAVLink response.",
                     "warn"
                 )
+
+            # Verify that the last mode change actually took effect. A silently
+            # rejected mode change is exactly what makes "RC tidak bisa menimpa"
+            # look like a dead RC link.
+            mode_req = shared_context.get("mode_request")
+            if mode_req and time.monotonic() - mode_req["at"] > 3.0:
+                shared_context["mode_request"] = None
+                if shared_context["flight_mode"] != mode_req["name"]:
+                    queue_web_log(
+                        f"[PIXHAWK] Mode {mode_req['name']} TIDAK diterapkan "
+                        f"(masih {shared_context['flight_mode']}). Cek: posisi saklar "
+                        f"FLTMODE_CH={shared_context.get('mode_switch_ch')} di RC, "
+                        f"3D GPS fix, atau PreArm message di atas.",
+                        "warn"
+                    )
+                else:
+                    queue_web_log(
+                        f"[PIXHAWK] Mode {mode_req['name']} aktif - kendali manual siap.",
+                        "info"
+                    )
+
+            # Re-request the RC mode-switch params a few times: PARAM_VALUE frames
+            # are easily lost on a noisy 433MHz link, and without them the takeover
+            # diagnostics cannot say which switch slot maps to which mode.
+            if shared_context.get("fltmode_param_tries", 0) < 6:
+                rc_params_known = (
+                    shared_context.get("mode_switch_ch") is not None
+                    and len(shared_context.get("mode_slots") or {}) >= 6
+                )
+                if not rc_params_known and time.monotonic() - shared_context.get("fltmode_param_at", 0.0) > 5.0:
+                    shared_context["fltmode_param_tries"] = shared_context.get("fltmode_param_tries", 0) + 1
+                    shared_context["fltmode_param_at"] = time.monotonic()
+                    request_param(master, "FLTMODE_CH")
+                    for slot in range(1, 7):
+                        request_param(master, f"FLTMODE{slot}")
 
             msg = master.recv_match(blocking=True, timeout=0.5)
             if not msg:
@@ -577,9 +680,9 @@ def mavlink_reader_thread(master):
                 remaining = getattr(msg, "battery_remaining", -1)
                 if 0 <= remaining <= 100:
                     telemetry_data["battery"] = float(remaining)
-                voltage_mv = getattr(msg, "voltage_battery", 0xFFFF)
-                if 0 < voltage_mv < 0xFFFF:
-                    telemetry_data["voltage"] = round(voltage_mv / 1000.0, 2)
+                voltages = [v for v in getattr(msg, "voltages", []) if 0 < v < 0xFFFF]
+                if voltages:
+                    telemetry_data["voltage"] = round(sum(voltages) / 1000.0, 2)
                 apply_battery_fallback()
 
             elif msg_type == 'RADIO_STATUS':
@@ -611,11 +714,48 @@ def mavlink_reader_thread(master):
                 # Fallback: ArduPilot mengirim RSSI receiver (0..254, 254 = terbaik)
                 # di RC_CHANNELS.rssi bila tidak ada RADIO_STATUS (mis. CRSF/ELRS
                 # tanpa mode MAVLink penuh). Nilai dBm adalah estimasi.
+                shared_context["rc_last_seen"] = time.time()
                 if time.time() - shared_context.get("last_radio_status_at", 0.0) > 3.0:
                     rc_rssi = getattr(msg, "rssi", 0)
                     if 0 < rc_rssi < 255:
                         telemetry_data["rssi"] = int(round(-120 + (rc_rssi / 254.0) * 70))
                         telemetry_data["lq"] = int(round(rc_rssi / 254.0 * 100))
+
+                # Flight-mode switch watch: proves the physical RC is (a) received
+                # by the FC and (b) actually mapped to a mode change.
+                switch_ch = int(shared_context.get("mode_switch_ch") or 5)
+                pwm = getattr(msg, f"chan{switch_ch}_raw", 0)
+                if pwm > 0:
+                    prev_pwm = shared_context.get("rc_modeswitch_pwm")
+                    if prev_pwm is None or abs(pwm - prev_pwm) > 20:
+                        shared_context["rc_modeswitch_pwm"] = pwm
+                        slot = rc_mode_slot(pwm)
+                        mode_id = shared_context.get("mode_slots", {}).get(slot)
+                        mode_label = mode_name_for_id(master, mode_id) if mode_id is not None else "belum diketahui"
+                        queue_web_log(
+                            f"[RC] Mode switch CH{switch_ch} = {pwm}us -> slot {slot} "
+                            f"({mode_label})",
+                            "system"
+                        )
+
+            elif msg_type == 'PARAM_VALUE':
+                pname = msg.param_id
+                if isinstance(pname, bytes):
+                    pname = pname.decode("utf-8", errors="ignore")
+                pname = pname.strip("\x00").strip()
+                pvalue = getattr(msg, "param_value", 0)
+                if pname == "FLTMODE_CH" and 0 < int(pvalue) <= 16:
+                    shared_context["mode_switch_ch"] = int(pvalue)
+                    print(f"\n[RC] Saklar flight mode fisik ada di channel {int(pvalue)} (FLTMODE_CH).")
+                elif len(pname) == 9 and pname.startswith("FLTMODE") and pname[-1] in "123456":
+                    slot = int(pname[-1])
+                    mode_id = int(pvalue)
+                    shared_context["mode_slots"][slot] = mode_id
+                    # mode_id 0 is STABILIZE — a valid slot value, so log it too.
+                    queue_web_log(
+                        f"[RC] Slot saklar {slot} -> {mode_name_for_id(master, mode_id)}",
+                        "system"
+                    )
 
             elif msg_type == 'COMMAND_ACK':
                 ack_map = {
@@ -654,11 +794,25 @@ def mavlink_reader_thread(master):
                         shared_context["gyro_calibrated"] = True
                         calibrate_gyro(master)
 
-            # Display status ke console per 100ms
+            # Display status ke console per 100ms & kirim GCS heartbeat per 1s
             now = time.time()
+            if int(now) != int(last_disp):
+                try:
+                    master.mav.heartbeat_send(
+                        mavutil.mavlink.MAV_TYPE_GCS,
+                        mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                        0, 0, mavutil.mavlink.MAV_STATE_ACTIVE
+                    )
+                except Exception:
+                    pass
             if now - last_disp >= 0.1:
                 arm_str = "ARMED" if shared_context["armed"] else "DISARMED"
                 mode_str = shared_context["flight_mode"]
+                rc_age = now - shared_context.get("rc_last_seen", 0.0)
+                if rc_age < 3.0:
+                    rc_str = f"RC:{shared_context.get('rc_modeswitch_pwm') or '?'}us"
+                else:
+                    rc_str = "RC:NONE!"
                 fix_short = {0: "NoGPS", 1: "NoFix", 2: "2DFix", 3: "3DFix", 4: "DGPS", 5: "RTK"}.get(shared_context.get("gps_fix", 0), "GPS?")
                 sats_num = shared_context.get("gps_sats", 0)
                 print(
@@ -667,7 +821,7 @@ def mavlink_reader_thread(master):
                     f"GPS:{fix_short}({sats_num}sat) {telemetry_data['latitude']:.5f},{telemetry_data['longitude']:.5f} | "
                     f"Alt:{telemetry_data['altitude']:5.1f}m Spd:{telemetry_data['speed']:4.1f}m/s | "
                     f"Bat:{telemetry_data['battery']:3.0f}% | "
-                    f"RSSI:{telemetry_data['rssi']}dBm  ",
+                    f"RSSI:{telemetry_data['rssi']}dBm {rc_str}  ",
                     end="", flush=True
                 )
                 last_disp = now
@@ -731,7 +885,13 @@ def main():
 
     print(f"[+] Heartbeat terdeteksi! Autopilot Type: {hb.autopilot}, System: {master.target_system}")
     request_message_streams(master)
-    set_pixhawk_param(master, "DISARM_DELAY", args.disarm_delay)
+    # Learn which RC channel carries the flight-mode switch + what each switch
+    # slot selects. This is what the operator needs to know for an RC takeover.
+    request_param(master, "FLTMODE_CH")
+    for slot in range(1, 7):
+        request_param(master, f"FLTMODE{slot}")
+    # DISARM_DELAY is an INT16 param; send it as REAL32 so the FC accepts it.
+    set_pixhawk_param(master, "DISARM_DELAY", args.disarm_delay, mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
 
     # Thread pembaca MAVLink
     reader_thread = threading.Thread(target=mavlink_reader_thread, args=(master,), daemon=True)

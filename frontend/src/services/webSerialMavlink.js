@@ -7,12 +7,68 @@ import { normalizeHeading } from "../utils/heading";
 
 const RAD_TO_DEG = 180 / Math.PI;
 
+// ArduCopter custom_mode ids. Used by the emergency-takeover path: sending a
+// mode change is the only way to get stick authority back out of AUTO.
+const COPTER_MODES = {
+  STABILIZE: 0,
+  ALT_HOLD: 2,
+  AUTO: 3,
+  GUIDED: 4,
+  LOITER: 5,
+  RTL: 6,
+  LAND: 9,
+  POSHOLD: 16,
+};
+
 // Timestamp of the last RADIO_STATUS frame; RC_CHANNELS is only used as an
 // RSSI/LQ fallback when the radio does not inject RADIO_STATUS itself.
 let lastRadioStatusAt = 0;
 
 export function isWebSerialSupported() {
   return typeof navigator !== "undefined" && "serial" in navigator;
+}
+
+// Build a MAVLink v1 HEARTBEAT (msgId 0, CRC_EXTRA = 50) as GCS
+function buildHeartbeatPacket(seq = 0) {
+  const payloadLen = 9;
+  const packet = new Uint8Array(6 + payloadLen + 2);
+  const view = new DataView(packet.buffer);
+
+  packet[0] = 0xfe;
+  packet[1] = payloadLen;
+  packet[2] = seq & 0xff;
+  packet[3] = 255; // GCS sysid
+  packet[4] = 190; // GCS compid
+  packet[5] = 0;   // HEARTBEAT
+
+  view.setUint32(6, 0, true); // custom_mode
+  packet[10] = 6; // MAV_TYPE_GCS
+  packet[11] = 8; // MAV_AUTOPILOT_INVALID
+  packet[12] = 0; // base_mode
+  packet[13] = 4; // MAV_STATE_ACTIVE
+  packet[14] = 3; // mavlink_version
+
+  let crc = 0xffff;
+  const crcAccumulate = (b) => {
+    let tmp = b ^ (crc & 0xff);
+    tmp ^= (tmp << 4) & 0xff;
+    crc = ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)) & 0xffff;
+  };
+  for (let i = 1; i < 6 + payloadLen; i++) crcAccumulate(packet[i]);
+  crcAccumulate(50);
+
+  view.setUint16(6 + payloadLen, crc, true);
+  return packet;
+}
+
+// MAVLink v2 truncates trailing zero bytes; zero-pad to expected message length.
+function padView(payload, expectedLen) {
+  if (payload.byteLength >= expectedLen) {
+    return new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  }
+  const padded = new Uint8Array(expectedLen);
+  padded.set(payload);
+  return new DataView(padded.buffer);
 }
 
 // Build a MAVLink v1 REQUEST_DATA_STREAM (msgId 66) packet
@@ -119,10 +175,11 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       onStatus?.({ armed });
       break;
     }
-    case 1: { // SYS_STATUS
-      if (payload.byteLength < 31) break;
-      const voltageMv = view.getUint16(14, true);
-      const battery = view.getInt8(30);
+    case 1: { // SYS_STATUS (v2 may truncate trailing 0s after voltage_battery)
+      if (payload.byteLength < 16) break;
+      const v = padView(payload, 31);
+      const voltageMv = v.getUint16(14, true);
+      const battery = payload.byteLength >= 31 ? v.getInt8(30) : -1;
       const patch = {};
       if (battery >= 0 && battery <= 100) patch.battery = battery;
       if (voltageMv > 0 && voltageMv !== 0xffff) {
@@ -135,15 +192,16 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       if (Object.keys(patch).length) onTelemetry?.(patch);
       break;
     }
-    case 147: { // BATTERY_STATUS
-      if (payload.byteLength < 36) break;
+    case 147: { // BATTERY_STATUS (v2 may truncate trailing 0s)
+      if (payload.byteLength < 12) break;
+      const v = padView(payload, 36);
       const patch = {};
       let totalMv = 0;
       for (let i = 0; i < 10; i++) {
-        const cellMv = view.getUint16(10 + i * 2, true);
+        const cellMv = v.getUint16(10 + i * 2, true);
         if (cellMv > 0 && cellMv !== 0xffff) totalMv += cellMv;
       }
-      const remaining = view.getInt8(35);
+      const remaining = payload.byteLength >= 36 ? v.getInt8(35) : -1;
       if (remaining >= 0 && remaining <= 100) patch.battery = remaining;
       if (totalMv > 0) {
         patch.voltage = Number((totalMv / 1000).toFixed(2));
@@ -187,13 +245,14 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       onTelemetry?.(patch);
       break;
     }
-    case 109: { // RADIO_STATUS
-      if (payload.byteLength < 9) break;
+    case 109: { // RADIO_STATUS (v2 truncates trailing remnoise=0 in ELRS to 8 bytes)
+      if (payload.byteLength < 5) break;
+      const v = padView(payload, 9);
       lastRadioStatusAt = Date.now();
-      const rssiRaw = view.getUint8(4);
-      const remRssi = view.getUint8(5);
-      const noiseRaw = view.getUint8(7);
-      const remNoise = view.getUint8(8);
+      const rssiRaw = v.getUint8(4);
+      const remRssi = v.getUint8(5);
+      const noiseRaw = v.getUint8(7);
+      const remNoise = v.getUint8(8);
 
       // ExpressLRS MAVLink mode: rssi = uplink LQ (0-255), remrssi = uplink RSSI
       // magnitude (positive dBm), noise = uplink SNR (int8), remnoise = 0.
@@ -207,6 +266,18 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
         const rssi = rssiRaw > 0 ? Math.round(rssiRaw / 1.9 - 127) : 0;
         const snr = Number(((rssiRaw - noiseRaw) / 1.9).toFixed(1));
         onTelemetry?.({ rssi, snr });
+      }
+      break;
+    }
+    case 35: { // RC_CHANNELS_RAW (fallback)
+      if (payload.byteLength < 22) break;
+      if (Date.now() - lastRadioStatusAt < 3000) break;
+      const rcRssi = view.getUint8(21);
+      if (rcRssi > 0 && rcRssi < 255) {
+        onTelemetry?.({
+          rssi: Math.round(-120 + (rcRssi / 254) * 70),
+          lq: Math.round((rcRssi / 254) * 100),
+        });
       }
       break;
     }
@@ -267,10 +338,12 @@ export async function connectWebSerial({
   let active = true;
   let reader = null;
   let writer = null;
+  let txSeq = 0;
 
-  // Request telemetry streams from Pixhawk
+  // Send GCS HEARTBEAT + request telemetry streams from Pixhawk
   if (port.writable) {
     writer = port.writable.getWriter();
+    await writer.write(buildHeartbeatPacket(txSeq++));
     const streams = [
       [10, 10], // EXTRA1 (Attitude)
       [6, 5],   // POSITION
@@ -280,11 +353,24 @@ export async function connectWebSerial({
       [3, 5],   // RC_CHANNELS (ELRS RSSI/LQ fallback)
     ];
     for (let i = 0; i < streams.length; i++) {
-      await writer.write(buildRequestDataStreamPacket(streams[i][0], streams[i][1], i));
+      await writer.write(buildRequestDataStreamPacket(streams[i][0], streams[i][1], txSeq++));
     }
     writer.releaseLock();
     writer = null;
   }
+
+  // Periodic GCS HEARTBEAT (1 Hz) so Pixhawk & ELRS MAVLink keep streaming
+  const hbTimer = setInterval(async () => {
+    if (!active || !port.writable || port.writable.locked) return;
+    try {
+      const w = port.writable.getWriter();
+      try {
+        await w.write(buildHeartbeatPacket(txSeq++));
+      } finally {
+        w.releaseLock();
+      }
+    } catch {}
+  }, 1000);
 
   // Background read loop
   (async () => {
@@ -363,6 +449,7 @@ export async function connectWebSerial({
         onLog?.(`Web Serial error: ${err.message}`, "error");
       }
     } finally {
+      clearInterval(hbTimer);
       if (active) {
         active = false;
         try { await port.close(); } catch {}
@@ -370,8 +457,6 @@ export async function connectWebSerial({
       }
     }
   })();
-
-  let txSeq = 0;
 
   return {
     sendCommand: async (cmd) => {
@@ -383,7 +468,13 @@ export async function connectWebSerial({
         LAND: [21, []],
         RTL: [20, []],
       };
-      const entry = map[cmd];
+      // Emergency takeover: ArduCopter ignores roll/pitch/throttle sticks while
+      // in AUTO, so the only way to hand control back to the pilot is a MODE
+      // CHANGE. MAV_CMD_DO_SET_MODE (176) with MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+      // and the ArduCopter custom_mode id does exactly what the FC's mode
+      // switch does over the air.
+      const copterMode = COPTER_MODES[cmd === "TAKEOVER" || cmd === "FORCE_MANUAL" || cmd === "MANUAL" ? "LOITER" : cmd];
+      const entry = map[cmd] || (copterMode !== undefined ? [176, [1, copterMode]] : null);
       if (!entry) return false;
       const w = port.writable.getWriter();
       try {
@@ -395,6 +486,7 @@ export async function connectWebSerial({
     },
     disconnect: async () => {
       active = false;
+      clearInterval(hbTimer);
       try { await reader?.cancel(); } catch {}
       try { await port.close(); } catch {}
       onLog?.("Web Serial terputus", "info");

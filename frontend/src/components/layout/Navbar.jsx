@@ -190,12 +190,21 @@ export default function Navbar() {
                 {/* Simulated Drone Commands */}
                 <div className="flex items-center gap-2 border-l border-amber-500/10 pl-4">
                     {isAirborne ? (
-                        <button
-                            onClick={() => commandDrone("LAND")}
-                            className="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
-                        >
-                            Land Drone
-                        </button>
+                        <div className="flex items-center gap-1">
+                            <button
+                                onClick={() => commandDrone("LOITER")}
+                                title="Emergency takeover: keluar dari AUTO (mode LOITER) supaya stik RC / kendali manual langsung aktif"
+                                className="px-3 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
+                            >
+                                Takeover
+                            </button>
+                            <button
+                                onClick={() => commandDrone("LAND")}
+                                className="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded text-xs font-semibold display-font uppercase tracking-wider transition-all duration-200 cursor-pointer shadow-xs"
+                            >
+                                Land Drone
+                            </button>
+                        </div>
                     ) : droneState === "DISARMED" ? (
                         <button
                             onClick={() => commandDrone("ARM")}
