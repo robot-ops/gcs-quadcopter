@@ -10,7 +10,7 @@ export function normalizeHeading(value) {
 }
 
 export function headingDegrees(value) {
-  return Math.round(normalizeHeading(value));
+  return Math.round(normalizeHeading(value)) % 360;
 }
 
 export function isHeadingKnown(value) {

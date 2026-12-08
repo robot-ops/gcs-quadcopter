@@ -6,11 +6,15 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Loader2 } from "lucide-react";
 import { normalizeHeading, headingDegrees } from "../utils/heading";
 
-// The drone.glb model is built nose-first along +X (gimbal/camera at +X,
-// left/right halves mirrored across the Z=0 plane). In the Three.js scene we
-// treat world -Z as north and +X as east, so a 0° heading needs the model
-// rotated +90° around Y to point the nose north.
+// The drone.glb model is a blended-wing VTOL whose pusher propeller + spinner
+// sit at +X, so the nose actually points along -X (left/right halves mirror
+// across Z=0). All attitude math below assumes the group's +X axis is the
+// nose, so the model is mounted inside a pivot rotated 180° around Y
+// (MODEL_PIVOT_Y). That makes the group frame +X = nose, +Y = up, +Z = right.
+// In the Three.js scene we treat world -Z as north and +X as east, so a 0°
+// heading needs the group rotated +90° around Y to point the nose north.
 const MODEL_NOSE_OFFSET = Math.PI / 2;
+const MODEL_PIVOT_Y = Math.PI;
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
@@ -103,6 +107,40 @@ export default function DroneTwin() {
     gridHelper.position.y = -0.8;
     scene.add(gridHelper);
 
+    // 3D North arrow & cardinal labels (N/E/S/W) on the ground plane (-Z = North)
+    const northArrowDir = new THREE.Vector3(0, 0, -1);
+    const northArrow = new THREE.ArrowHelper(
+      northArrowDir,
+      new THREE.Vector3(0, -0.78, -1.8),
+      1.6,
+      0xd97706,
+      0.45,
+      0.32
+    );
+    scene.add(northArrow);
+
+    const makeCardinalLabel = (text, color, pos) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = color;
+      ctx.font = "bold 84px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, 64, 64);
+      const tex = new THREE.CanvasTexture(canvas);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.set(pos[0], pos[1], pos[2]);
+      sprite.scale.set(0.8, 0.8, 1);
+      scene.add(sprite);
+    };
+    makeCardinalLabel("N", "#d97706", [0, -0.55, -4.1]);
+    makeCardinalLabel("E", "#78716c", [4.1, -0.55, 0]);
+    makeCardinalLabel("S", "#78716c", [0, -0.55, 4.1]);
+    makeCardinalLabel("W", "#78716c", [-4.1, -0.55, 0]);
+
     // Shadow catcher invisible plane
     const planeGeom = new THREE.PlaneGeometry(10, 10);
     const planeMat = new THREE.ShadowMaterial({ opacity: 0.15 });
@@ -174,7 +212,7 @@ export default function DroneTwin() {
         { x: -1, z: -1 }
       ];
 
-      dirs.forEach((dir, idx) => {
+      dirs.forEach((dir) => {
         const armGeom = new THREE.CylinderGeometry(armThick, armThick, armLen, 12);
         const armMesh = new THREE.Mesh(armGeom, armMat);
         armMesh.rotation.x = Math.PI / 2;
@@ -193,7 +231,7 @@ export default function DroneTwin() {
         // Two-blade Props
         const propGeom = new THREE.BoxGeometry(0.65, 0.012, 0.06);
         const propMat = new THREE.MeshStandardMaterial({
-          color: idx < 2 ? 0xd97706 : 0x71717a, // Front: Amber, Back: Zinc grey
+          color: dir.x > 0 ? 0xd97706 : 0x71717a, // Front (+X nose): Amber, Back: Zinc grey
           transparent: true,
           opacity: 0.9
         });
@@ -299,11 +337,20 @@ export default function DroneTwin() {
         });
         console.log("Traversed meshes, converted materials:", convertedMaterials, "Propellers found:", propellersRef.current.length);
 
+        // Mount the model nose-forward. The GLB nose points along -X while the
+        // attitude math (and the procedural fallback) put the nose on +X, so
+        // the model lives in a pivot rotated 180° around Y. This also fixes
+        // pitch/roll: without it a nose-up command tilts the nose down.
+        const modelPivot = new THREE.Group();
+        modelPivot.name = "droneModelPivot";
+        modelPivot.rotation.y = MODEL_PIVOT_Y;
+        modelPivot.add(model);
+
         // Add model to droneGroup
         while (droneGroup.children.length > 0) {
           droneGroup.remove(droneGroup.children[0]);
         }
-        droneGroup.add(model);
+        droneGroup.add(modelPivot);
         
         console.log("Added model and test box to droneGroup. droneGroup children count:", droneGroup.children.length);
         setModelLoading(false);

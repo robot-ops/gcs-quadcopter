@@ -100,14 +100,19 @@ export default function Dashboard() {
                             {/* The artificial horizon sphere container */}
                             <div className="relative w-48 h-48 rounded-full border-4 border-amber-500/20 bg-stone-100 overflow-hidden shadow-inner flex items-center justify-center">
                                 
-                                {/* Sky & Ground boundary: pitch moves the horizon,
-                                    roll tilts it opposite to the bank (right bank =
-                                    right wing down, so the horizon's right side rises).
-                                    That is the same physical attitude the 3D twin shows. */}
+                                {/* Sky & Ground boundary.
+                                    Pitch: +pitch pushes the horizon down, so more
+                                    sky shows above the aircraft (= nose up).
+                                    Roll: the sphere rotates WITH the bank (+roll =
+                                    clockwise, right side of the horizon dips), so it
+                                    reads like the 3D twin seen from the default
+                                    camera. This is the operator-chosen "outside-in"
+                                    look on purpose — a real inside-out HUD would use
+                                    -roll. Do not flip the sign without asking. */}
                                 <div 
                                     className="absolute w-72 h-72 flex flex-col transition-transform duration-100 ease-out"
                                     style={{
-                                        transform: `translateY(${(currentTelemetry?.pitch || 0) * 1.5}px) rotate(${-(currentTelemetry?.roll || 0)}deg)`
+                                        transform: `translateY(${(currentTelemetry?.pitch || 0) * 1.5}px) rotate(${currentTelemetry?.roll || 0}deg)`
                                     }}
                                 >
                                     {/* Sky (above horizon = positive pitch) */}
