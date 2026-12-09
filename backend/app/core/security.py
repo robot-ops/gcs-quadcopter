@@ -77,3 +77,15 @@ def decode_token(token: str):
         return payload
     except JWTError:
         return None
+
+
+def decode_access_token(token: str):
+    """Decode a token and only accept access tokens.
+
+    Refresh tokens are long-lived and must never be usable as bearer
+    credentials on protected REST/WebSocket endpoints.
+    """
+    payload = decode_token(token)
+    if not payload or payload.get("type") != "access":
+        return None
+    return payload

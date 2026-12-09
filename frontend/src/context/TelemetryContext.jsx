@@ -83,6 +83,20 @@ function normalizeTelemetry(tel) {
   return { ...tel, yaw: normalizeHeading(tel.yaw) };
 }
 
+// WebSocket handshakes cannot carry an Authorization header, so attach the
+// access token as a query param. The backend rejects the socket without it.
+function buildAuthenticatedWsUrl(baseUrl) {
+  try {
+    const token = localStorage.getItem("access_token");
+    if (!token) return baseUrl;
+    const url = new URL(baseUrl);
+    url.searchParams.set("token", token);
+    return url.toString();
+  } catch {
+    return baseUrl;
+  }
+}
+
 export function TelemetryProvider({ children }) {
   const [currentTelemetry, setCurrentTelemetry] = useState(DEFAULT_TELEMETRY);
   const [telemetryHistory, setTelemetryHistory] = useState([DEFAULT_TELEMETRY]);
@@ -326,7 +340,7 @@ export function TelemetryProvider({ children }) {
       if (isDisposed || useSimulation) return;
 
       try {
-        const socket = new WebSocket(wsUrl);
+        const socket = new WebSocket(buildAuthenticatedWsUrl(wsUrl));
         socketRef.current = socket;
 
         socket.onopen = () => {
@@ -391,12 +405,15 @@ export function TelemetryProvider({ children }) {
           }
         };
 
-        socket.onclose = () => {
+        socket.onclose = (ev) => {
           setIsSocketConnected(false);
-          if (!isDisposed) {
-            console.log("WebSocket telemetry disconnected. Reconnecting in 3s...");
-            reconnectTimer = setTimeout(connect, 3000);
+          if (isDisposed) return;
+          if (ev && ev.code === 1008) {
+            addEventLog("[WS] Koneksi ditolak: token tidak valid atau sesi berakhir. Silakan login ulang.", "error");
+            return;
           }
+          console.log("WebSocket telemetry disconnected. Reconnecting in 3s...");
+          reconnectTimer = setTimeout(connect, 3000);
         };
 
         socket.onerror = (err) => {

@@ -10,7 +10,7 @@ from app.database.database import get_db
 
 from app.models.user import User
 
-from app.core.security import decode_token
+from app.core.security import decode_access_token
 
 
 # oauth2_scheme = OAuth2PasswordBearer(
@@ -26,7 +26,7 @@ def get_current_user(
     db: Session = Depends(get_db)
 ):
 
-    payload = decode_token(token)
+    payload = decode_access_token(token)
 
     if not payload:
 
@@ -35,9 +35,9 @@ def get_current_user(
             detail="Invalid token"
         )
 
-    user_id = payload.get("sub")
-
-    if not user_id:
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
 
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -46,7 +46,7 @@ def get_current_user(
 
     user = (
         db.query(User)
-        .filter(User.id == int(user_id))
+        .filter(User.id == user_id)
         .first()
     )
 

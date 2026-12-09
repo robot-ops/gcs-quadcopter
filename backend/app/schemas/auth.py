@@ -10,7 +10,9 @@ class RegisterRequest(BaseModel):
 
     password: str
 
-    role: str
+    # Public self-registration must not be able to choose a privileged role.
+    # Privileged accounts (ADMIN) are provisioned by seeding/an administrator.
+    role: str = "OPERATOR"
 
 
 class LoginRequest(BaseModel):

@@ -62,10 +62,21 @@ class AuthService:
                 detail="Email already exists"
             )
 
+        # Never trust the client-supplied role on a public endpoint: allowing
+        # "ADMIN" here let anyone self-register as an administrator.
+        requested_role = (payload.role or "OPERATOR").upper()
+
+        if requested_role != "OPERATOR":
+
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only OPERATOR accounts can be self-registered"
+            )
+
         role = (
             db.query(Role)
             .filter(
-                Role.name == payload.role.upper()
+                Role.name == requested_role
             )
             .first()
         )

@@ -5,6 +5,9 @@ from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.websocket.manager import manager
+from app.core.security import decode_access_token
+from app.database.session import SessionLocal
+from app.models.user import User
 
 from app.api.v1.auth import (router as auth_router)
 from app.api.v1.admin import (router as admin_router)
@@ -41,8 +44,46 @@ def root():
     }
 
 
+def _authenticate_websocket(websocket: WebSocket):
+    """Return the User for a valid access token in the query string, else None.
+
+    Browsers cannot send an Authorization header on a WebSocket handshake, so the
+    short-lived access token is passed as ``?token=``. This closes the previous
+    hole where anyone could open the socket and issue ARM/TAKEOFF commands.
+    """
+    token = (
+        websocket.query_params.get("token")
+        or websocket.query_params.get("access_token")
+    )
+    if not token:
+        return None
+
+    payload = decode_access_token(token)
+    if not payload:
+        return None
+
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return None
+
+    db = SessionLocal()
+    try:
+        return db.query(User).filter(User.id == user_id).first()
+    except Exception:
+        # A DB outage must not crash the handshake; treat it as unauthorized.
+        return None
+    finally:
+        db.close()
+
+
 @app.websocket("/ws/telemetry")
 async def telemetry_ws(websocket: WebSocket):
+    if _authenticate_websocket(websocket) is None:
+        # 1008 = policy violation; reject the handshake before accepting.
+        await websocket.close(code=1008)
+        return
+
     await manager.connect(websocket)
     try:
         while True:

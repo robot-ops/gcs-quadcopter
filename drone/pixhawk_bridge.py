@@ -407,10 +407,16 @@ def execute_command(master, cmd):
         print(f"[!] Command tidak dikenal: {cmd}")
 
 async def websocket_command_task(master, backend_url):
-    ws_url = backend_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://") + "/ws/telemetry"
+    ws_base = backend_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://") + "/ws/telemetry"
     while shared_context["running"]:
         try:
-            print(f"[WS] Menghubungkan ke backend command channel: {ws_url}...")
+            # The command channel now requires a valid access token. Make sure we
+            # have a fresh one before (re)connecting so authentication succeeds.
+            if not shared_context.get("token"):
+                refresh_token()
+            token = shared_context.get("token")
+            ws_url = f"{ws_base}?token={token}" if token else ws_base
+            print(f"[WS] Menghubungkan ke backend command channel: {ws_base}...")
             async with websockets.connect(ws_url) as ws:
                 print("[WS] Terhubung! Siap menerima tombol kontrol dari Web GCS.")
                 queue_web_log("Pixhawk 2.4.8 (433MHz Telemetry) connected to GCS.", "system", "ARMED" if shared_context["armed"] else "DISARMED")
@@ -449,6 +455,9 @@ async def websocket_command_task(master, backend_url):
                     sender_task.cancel()
         except Exception:
             if shared_context["running"]:
+                # The access token may have expired while disconnected; re-login
+                # before the next attempt, otherwise the handshake keeps failing.
+                refresh_token()
                 await asyncio.sleep(2.0)
 
 def mavlink_reader_thread(master):
