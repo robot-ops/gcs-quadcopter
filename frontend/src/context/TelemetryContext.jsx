@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useRef } from "react";
 import { getLatestTelemetry, getTelemetryHistory, uploadMissionApi, getLatestMissionApi, getFlightLogsApi, deleteFlightLogApi } from "../api/telemetryApi";
-import { connectWebSerial } from "../services/webSerialMavlink";
+import { connectWebSerial, isWebSerialSupported } from "../services/webSerialMavlink";
 import { normalizeHeading } from "../utils/heading";
 
 const TelemetryContext = createContext(null);
@@ -22,6 +22,26 @@ function loadSavedSettings() {
   } catch {
     return DEFAULT_SETTINGS;
   }
+}
+
+// Reloading the page must not silently fall back to the simulator: that is how a
+// live flight ends up with the GCS showing fake data. Persist the operator's mode
+// so a refresh immediately reconnects to the same source.
+function loadPersistedSimulation() {
+  try {
+    const raw = localStorage.getItem("aerolink_gcs_mode");
+    if (raw === "live") return false;
+    if (raw === "sim") return true;
+  } catch { /* ignore storage errors */ }
+  return true;
+}
+
+function loadPersistedBaudRate() {
+  try {
+    const raw = Number(localStorage.getItem("aerolink_serial_baud"));
+    if (Number.isFinite(raw) && raw >= 1200) return raw;
+  } catch { /* ignore storage errors */ }
+  return 57600;
 }
 
 function formatDbFlightLog(log) {
@@ -69,7 +89,7 @@ export function TelemetryProvider({ children }) {
   const [isSocketConnected, setIsSocketConnected] = useState(false);
   const [droneState, setDroneState] = useState("DISARMED"); // DISARMED, ARMED, TAKEOFF, FLYING, LANDING
   const [activeDroneId, setActiveDroneId] = useState(1);
-  const [useSimulation, setUseSimulation] = useState(true);
+  const [useSimulation, setUseSimulationState] = useState(loadPersistedSimulation);
   const [waypoints, setWaypoints] = useState([
     { lat: -6.2088, lng: 106.8456, seq: 1, alt: 15.0 },
     { lat: -6.2078, lng: 106.8466, seq: 2, alt: 15.0 },
@@ -95,9 +115,52 @@ export function TelemetryProvider({ children }) {
     angle: 0,
   });
   const [isSerialConnected, setIsSerialConnected] = useState(false);
-  const [serialBaudRate, setSerialBaudRate] = useState(57600);
+  const [serialBaudRate, setSerialBaudRateState] = useState(loadPersistedBaudRate);
   const [missionUploadStatus, setMissionUploadStatus] = useState("idle");
   const missionUploadTimerRef = useRef(null);
+
+  // Keep the simulator/live choice and baud rate across reloads.
+  const setUseSimulation = (value) => {
+    setUseSimulationState((prev) => {
+      const next = typeof value === "function" ? value(prev) : value;
+      try {
+        localStorage.setItem("aerolink_gcs_mode", next ? "sim" : "live");
+      } catch { /* ignore storage errors */ }
+      return next;
+    });
+  };
+
+  const setSerialBaudRate = (value) => {
+    setSerialBaudRateState((prev) => {
+      const next = typeof value === "function" ? value(prev) : value;
+      try {
+        localStorage.setItem("aerolink_serial_baud", String(next));
+      } catch { /* ignore storage errors */ }
+      return next;
+    });
+  };
+
+  // A drone that is DISARMED on the bench can still report a drifted barometric
+  // altitude > 0.5 m, which used to flip the Arm button into Takeover/Land as
+  // soon as live telemetry arrived. Only treat the UAV as airborne when the
+  // flight controller says it is armed (or the state machine knows it flies).
+  const airborneState = ["TAKEOFF", "FLYING", "LANDING"].includes(droneState);
+  const isArmed = droneState === "ARMED" || airborneState;
+  const isAirborne = airborneState || (isArmed && Number(currentTelemetry.altitude) > 2.0);
+
+  // Flight log collection for the flight log page
+  const [flightLogs, setFlightLogs] = useState([]);
+  const [eventLogs, setEventLogs] = useState([
+    { time: new Date().toLocaleTimeString(), text: "GCS Initialized. Waiting for telemetry stream...", type: "system" }
+  ]);
+
+  const addEventLog = (text, type = "info") => {
+    const timeStr = new Date().toLocaleTimeString();
+    setEventLogs(prev => {
+      if (prev[0]?.text === text) return prev;
+      return [{ time: timeStr, text, type }, ...prev.slice(0, 29)];
+    });
+  };
 
   useEffect(() => () => {
     if (missionUploadTimerRef.current) {
@@ -105,12 +168,13 @@ export function TelemetryProvider({ children }) {
     }
   }, []);
 
-  const connectSerial = async (baudOverride) => {
+  const connectSerial = async (baudOverride, portOverride) => {
     const baud = baudOverride ?? serialBaudRate;
     try {
       setUseSimulation(false);
       const conn = await connectWebSerial({
         baudRate: baud,
+        port: portOverride,
         onTelemetry: (patch) => {
           setCurrentTelemetry((prev) => {
             const next = normalizeTelemetry({ ...prev, ...patch, created_at: new Date().toISOString() });
@@ -143,10 +207,18 @@ export function TelemetryProvider({ children }) {
         onDisconnect: () => {
           serialConnRef.current = null;
           setIsSerialConnected(false);
+          try {
+            localStorage.removeItem("aerolink_serial_auto");
+          } catch { /* ignore storage errors */ }
         },
       });
       serialConnRef.current = conn;
       setIsSerialConnected(true);
+      // Remember the intent so a page refresh can reopen the already-granted
+      // serial port without the user having to click Connect again.
+      try {
+        localStorage.setItem("aerolink_serial_auto", "1");
+      } catch { /* ignore storage errors */ }
     } catch (err) {
       addEventLog(err.message || "Gagal menghubungkan Web Serial", "error");
       throw err;
@@ -154,6 +226,9 @@ export function TelemetryProvider({ children }) {
   };
 
   const disconnectSerial = async () => {
+    try {
+      localStorage.removeItem("aerolink_serial_auto");
+    } catch { /* ignore storage errors */ }
     if (serialConnRef.current) {
       await serialConnRef.current.disconnect();
       serialConnRef.current = null;
@@ -161,19 +236,50 @@ export function TelemetryProvider({ children }) {
     }
   };
 
-  // Flight log collection for the flight log page
-  const [flightLogs, setFlightLogs] = useState([]);
-  const [eventLogs, setEventLogs] = useState([
-    { time: new Date().toLocaleTimeString(), text: "GCS Initialized. Waiting for telemetry stream...", type: "system" }
-  ]);
+  // Browser serial permission survives a reload, so silently reopen the last
+  // granted port on mount. A refresh mid-flight then costs a second of data
+  // instead of leaving the aircraft uncontrolled until someone clicks Connect.
+  const serialAutoTriedRef = useRef(false);
+  useEffect(() => {
+    // Guard against StrictMode's double effect invocation (dev) so the same port
+    // is not opened twice.
+    if (serialAutoTriedRef.current) return undefined;
+    serialAutoTriedRef.current = true;
 
-  const addEventLog = (text, type = "info") => {
-    const timeStr = new Date().toLocaleTimeString();
-    setEventLogs(prev => {
-      if (prev[0]?.text === text) return prev;
-      return [{ time: timeStr, text, type }, ...prev.slice(0, 29)];
-    });
-  };
+    let shouldRestore = false;
+    try {
+      shouldRestore = localStorage.getItem("aerolink_serial_auto") === "1";
+    } catch { /* ignore storage errors */ }
+    if (!shouldRestore || !isWebSerialSupported()) return undefined;
+
+    (async () => {
+      try {
+        const ports = await navigator.serial.getPorts();
+        if (!ports || ports.length === 0) return;
+        await connectSerial(serialBaudRate, ports[0]);
+      } catch (err) {
+        addEventLog(
+          `[SERIAL] Auto-reconnect gagal: ${err.message}. Klik Connect untuk memilih port lagi.`,
+          "warn"
+        );
+      }
+    })();
+
+    return undefined;
+    // Intentionally run once on mount; connectSerial closes over the persisted baud.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Warn before a reload/close while the GCS is actually in control of the UAV.
+  useEffect(() => {
+    if (!isSerialConnected && !isSocketConnected && !isAirborne) return undefined;
+    const handler = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [isSerialConnected, isSocketConnected, isAirborne]);
 
   // Fetch initial telemetry and history when switching to live mode
   useEffect(() => {
@@ -573,7 +679,7 @@ export function TelemetryProvider({ children }) {
       const next = { ...prev, ...newPartial };
       try {
         localStorage.setItem("aerolink_gcs_settings", JSON.stringify(next));
-      } catch {}
+      } catch { /* ignore storage errors */ }
       return next;
     });
   };
@@ -613,7 +719,7 @@ export function TelemetryProvider({ children }) {
       updateSettings,
       eventLogs,
       addEventLog,
-      isAirborne: currentTelemetry.altitude > 0.5 || ["TAKEOFF", "FLYING", "LANDING"].includes(droneState),
+      isAirborne,
       missionUploadStatus,
       isSerialConnected,
       serialBaudRate,

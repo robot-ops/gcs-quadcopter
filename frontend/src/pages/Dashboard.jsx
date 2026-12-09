@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTelemetry } from "../context/TelemetryContext";
 import MapTracking from "./MapTracking";
 import AltitudeCard from "../components/cards/AltitudeCard";
@@ -14,6 +14,10 @@ export default function Dashboard() {
     const { currentTelemetry, droneState, eventLogs, addEventLog, settings } = useTelemetry();
     const [activeView, setActiveView] = useState("3d");
     const heading = headingDegrees(currentTelemetry?.yaw);
+    // Only log when a value crosses into the danger zone (not on every telemetry
+    // frame), otherwise the terminal fills with near-identical warnings in seconds.
+    const batteryWarnedRef = useRef(false);
+    const rssiWarnedRef = useRef(false);
 
     // Reactively add logs based on telemetry change
     useEffect(() => {
@@ -21,15 +25,26 @@ export default function Dashboard() {
 
         // Battery warnings (ignore -1/unknown sentinel)
         const batLimit = settings?.batteryThreshold ?? 20;
-        if (currentTelemetry.battery >= 0 && currentTelemetry.battery < batLimit) {
-            addEventLog(`Battery Critical: ${currentTelemetry.battery}% (< ${batLimit}%)`, "warn");
+        const battery = Number(currentTelemetry.battery);
+        if (Number.isFinite(battery) && battery >= 0) {
+            if (battery < batLimit && !batteryWarnedRef.current) {
+                batteryWarnedRef.current = true;
+                addEventLog(`Battery Critical: ${battery}% (< ${batLimit}%)`, "warn");
+            } else if (battery >= batLimit) {
+                batteryWarnedRef.current = false;
+            }
         }
 
         // RF Link Lost / Restored detection (RSSI is a negative dBm value; 0 = unknown)
-        const rssi = currentTelemetry.rssi;
+        const rssi = Number(currentTelemetry.rssi);
         const rssiLimit = settings?.rssiThreshold ?? -90;
-        if (rssi < 0 && rssi <= rssiLimit) {
-            addEventLog(`RF Link Weak/Lost: RSSI ${rssi} dBm (Threshold: ${rssiLimit} dBm)`, "warn");
+        if (Number.isFinite(rssi) && rssi < 0) {
+            if (rssi <= rssiLimit && !rssiWarnedRef.current) {
+                rssiWarnedRef.current = true;
+                addEventLog(`RF Link Weak/Lost: RSSI ${rssi} dBm (Threshold: ${rssiLimit} dBm)`, "warn");
+            } else if (rssi > rssiLimit) {
+                rssiWarnedRef.current = false;
+            }
         }
     }, [currentTelemetry?.battery, currentTelemetry?.rssi, settings?.batteryThreshold, settings?.rssiThreshold]);
 
@@ -226,7 +241,7 @@ export default function Dashboard() {
                 </div>
 
                 {/* System Terminal Log */}
-                <div className="glass-panel p-5 rounded-2xl border border-amber-500/15 flex flex-col h-full">
+                <div className="glass-panel p-5 rounded-2xl border border-amber-500/15 flex flex-col h-[352px]">
                     <h3 className="text-xs uppercase tracking-widest font-bold text-stone-500 display-font mb-4 w-full flex items-center justify-between">
                         <span>Event Terminal</span>
                         <div className="flex items-center gap-1 text-[10px] text-amber-700 font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/10">
@@ -235,8 +250,8 @@ export default function Dashboard() {
                         </div>
                     </h3>
 
-                    {/* Console body */}
-                    <div className="flex-1 bg-stone-900 rounded-xl p-4 font-mono text-xs text-stone-300 space-y-2.5 overflow-y-auto max-h-[160px] lg:max-h-none border border-stone-800">
+                    {/* Console body — fixed height, scrolls internally so the panel never grows */}
+                    <div className="flex-1 min-h-0 bg-stone-900 rounded-xl p-4 font-mono text-xs text-stone-300 space-y-2.5 overflow-y-auto border border-stone-800">
                         {eventLogs.map((log, idx) => (
                             <div key={idx} className="flex items-start gap-2 leading-relaxed">
                                 <span className="text-amber-500 font-bold shrink-0">[{log.time}]</span>

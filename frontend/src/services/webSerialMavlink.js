@@ -170,6 +170,11 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
   switch (msgId) {
     case 0: { // HEARTBEAT (len >= 9)
       if (payload.byteLength < 7) break;
+      // Ignore HEARTBEATs from non-autopilot nodes (GCS, companion, radio). Only
+      // the flight controller may change the armed state, otherwise one stray
+      // frame can flip the GCS into "disarmed" or back mid-flight.
+      const autopilot = view.getUint8(5);
+      if (autopilot === 8 /* MAV_AUTOPILOT_INVALID */) break;
       const baseMode = view.getUint8(6);
       const armed = (baseMode & 128) !== 0;
       onStatus?.({ armed });
@@ -316,6 +321,9 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
 
 export async function connectWebSerial({
   baudRate = 57600,
+  // Pass a port returned by navigator.serial.getPorts() to reopen an already
+  // authorised port after a reload without showing the browser picker again.
+  port: providedPort = null,
   onTelemetry,
   onStatus,
   onLog,
@@ -325,7 +333,7 @@ export async function connectWebSerial({
     throw new Error("Browser tidak mendukung Web Serial API. Gunakan Chrome, Edge, atau Opera via HTTPS.");
   }
 
-  const port = await navigator.serial.requestPort();
+  const port = providedPort || await navigator.serial.requestPort();
   await port.open({
     baudRate: Number(baudRate),
     dataBits: 8,
