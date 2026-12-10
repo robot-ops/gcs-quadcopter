@@ -5,6 +5,8 @@ Covers:
   * public self-registration cannot escalate to the ADMIN role
 """
 
+from datetime import datetime
+
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine
@@ -13,7 +15,10 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401  (register all tables on Base.metadata)
 from app.database.base import Base
+from app.models.drone import Drone
+from app.models.flight_log import FlightLog
 from app.models.role import Role
+from app.models.user import User
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -21,6 +26,7 @@ from app.core.security import (
 )
 from app.schemas.auth import RegisterRequest
 from app.services.auth_services import AuthService
+from app.services.flight_log_services import FlightLogService
 
 
 @pytest.fixture()
@@ -79,3 +85,45 @@ def test_public_registration_defaults_to_operator(db):
     user = AuthService.register(db, payload)
 
     assert user.role.name == "OPERATOR"
+
+
+def _make_user(db, username, role):
+    user = User(
+        username=username,
+        email=f"{username}@example.com",
+        password_hash="not-used",
+        role_id=role.id,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def test_operator_cannot_delete_another_users_flight_log(db):
+    admin_role = db.query(Role).filter(Role.name == "ADMIN").first()
+    operator_role = db.query(Role).filter(Role.name == "OPERATOR").first()
+    admin = _make_user(db, "admin", admin_role)
+    operator = _make_user(db, "operator", operator_role)
+
+    drone = Drone(user_id=admin.id, serial_number="SN-1", name="Admin Drone")
+    db.add(drone)
+    db.commit()
+    db.refresh(drone)
+
+    log = FlightLog(
+        drone_id=drone.id,
+        start_time=datetime.utcnow(),
+        end_time=datetime.utcnow(),
+    )
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+
+    # A different user cannot delete the log (treated as not found).
+    assert FlightLogService.delete(db, log.id, operator) is False
+    assert db.query(FlightLog).filter(FlightLog.id == log.id).first() is not None
+
+    # The owning/admin can.
+    assert FlightLogService.delete(db, log.id, admin) is True
+    assert db.query(FlightLog).filter(FlightLog.id == log.id).first() is None

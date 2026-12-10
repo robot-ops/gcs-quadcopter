@@ -37,7 +37,7 @@ def delete_flight_log(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
-    success = FlightLogService.delete(db, log_id)
+    success = FlightLogService.delete(db, log_id, current_user)
     if not success:
         raise HTTPException(status_code=404, detail="Flight log not found")
     return {"status": "deleted", "id": log_id}

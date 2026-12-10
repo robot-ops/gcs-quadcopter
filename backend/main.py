@@ -5,6 +5,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.websocket.manager import manager
+from app.core.config import settings
 from app.core.security import decode_access_token
 from app.database.session import SessionLocal
 from app.models.user import User
@@ -21,9 +22,17 @@ app = FastAPI(
     version="1.0.0"
 )
 
+# Wildcard origins cannot be combined with credentialed requests, and exposing
+# the command API to every origin is unsafe. Keep an explicit allowlist.
+allowed_origins = [
+    origin.strip()
+    for origin in settings.CORS_ORIGINS.split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
