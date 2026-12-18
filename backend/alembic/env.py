@@ -5,6 +5,7 @@ from sqlalchemy import pool
 
 from alembic import context
 from app.models.user import Base
+from app.database.session import DATABASE_URL
 
 import app.models
 
@@ -13,6 +14,11 @@ import app.models
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
+
+# Use the same database credentials as the running FastAPI app (.env), instead
+# of the hardcoded root:@localhost URL in alembic.ini. On many VPS installs
+# MySQL root uses unix_socket auth, so TCP login as root fails with error 1698.
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
