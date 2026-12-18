@@ -25,10 +25,13 @@ class TelemetryService:
             yaw=payload.yaw,
 
             battery=payload.battery,
+            voltage=payload.voltage,
+            current=payload.current,
             speed=payload.speed,
 
             rssi=payload.rssi,
-            snr=payload.snr
+            snr=payload.snr,
+            lq=payload.lq
         )
 
         db.add(telemetry)
@@ -59,8 +62,9 @@ class TelemetryService:
                     "rssi": telemetry.rssi,
                     "snr": telemetry.snr,
 
-                    "voltage": payload.voltage,
-                    "lq": payload.lq,
+                    "voltage": telemetry.voltage,
+                    "current": telemetry.current,
+                    "lq": telemetry.lq,
 
                     "created_at": str(
                         telemetry.created_at

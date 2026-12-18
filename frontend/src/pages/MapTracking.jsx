@@ -1,13 +1,13 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTelemetry } from "../context/TelemetryContext";
 import { MapContainer, TileLayer, Marker, Polyline, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { normalizeHeading, headingDegrees } from "../utils/heading";
-import { 
-  Crosshair, 
-  Home, 
-  Map, 
+import { isValidGps } from "../utils/gps";
+import {
+  Crosshair,
+  Map,
   Layers, 
   Compass, 
   Battery, 
@@ -18,9 +18,6 @@ import {
   Loader2
 } from "lucide-react";
 
-// Home station coordinate constant
-const HOME_COORDINATE = [-6.2088, 106.8456];
-
 // Map theme URLs (Tile server publik tanpa API Key — OSM, Esri Satellite, OpenTopo)
 const MAP_TILE_THEMES = {
   light: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
@@ -29,18 +26,6 @@ const MAP_TILE_THEMES = {
 };
 
 // Custom Division Icon generators
-const createHomeIcon = () => new L.divIcon({
-  html: `<div class="w-8 h-8 flex items-center justify-center bg-stone-800 text-amber-500 rounded-lg shadow-lg border border-amber-500/30">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4">
-            <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-            <polyline points="9 22 9 12 15 12 15 22"></polyline>
-          </svg>
-         </div>`,
-  className: "",
-  iconSize: [32, 32],
-  iconAnchor: [16, 16]
-});
-
 const createDroneIcon = (heading, droneState) => new L.divIcon({
   html: `<div class="relative w-8 h-8 flex items-center justify-center">
           ${droneState === "FLYING" || droneState === "TAKEOFF" ? 
@@ -57,20 +42,23 @@ const createDroneIcon = (heading, droneState) => new L.divIcon({
 });
 
 // Map control helper component
-function MapController({ targetDrone, targetHome, dronePosition, homePosition }) {
+function MapController({ targetDrone, dronePosition }) {
   const map = useMap();
+  const centeredOnce = useRef(false);
+
+  // Once the first real GPS fix arrives, center on the drone.
+  useEffect(() => {
+    if (dronePosition && !centeredOnce.current) {
+      centeredOnce.current = true;
+      map.setView(dronePosition, 17, { animate: false });
+    }
+  }, [dronePosition, map]);
 
   useEffect(() => {
-    if (targetDrone) {
-      map.panTo(dronePosition, { animate: true, duration: 0.8 });
+    if (targetDrone && dronePosition) {
+      map.flyTo(dronePosition, 17, { animate: true, duration: 0.8 });
     }
   }, [targetDrone, dronePosition, map]);
-
-  useEffect(() => {
-    if (targetHome) {
-      map.panTo(homePosition, { animate: true, duration: 0.8 });
-    }
-  }, [targetHome, homePosition, map]);
 
   return null;
 }
@@ -78,13 +66,12 @@ function MapController({ targetDrone, targetHome, dronePosition, homePosition })
 export default function MapTracking() {
   const { currentTelemetry, telemetryHistory, droneState, isSocketConnected, useSimulation } = useTelemetry();
   const [mapTheme, setMapTheme] = useState("light");
-  const [targetDrone, setTargetDrone] = useState(true);
-  const [targetHome, setTargetHome] = useState(false);
+  const [targetDrone, setTargetDrone] = useState(false);
 
-  const dronePosition = [
-    currentTelemetry?.latitude || -6.2088,
-    currentTelemetry?.longitude || 106.8456
-  ];
+  const hasGps = isValidGps(currentTelemetry?.latitude, currentTelemetry?.longitude);
+  const dronePosition = hasGps
+    ? [Number(currentTelemetry.latitude), Number(currentTelemetry.longitude)]
+    : null;
 
   const heading = headingDegrees(currentTelemetry?.yaw);
   const batteryPct = Number(currentTelemetry?.battery);
@@ -96,32 +83,16 @@ export default function MapTracking() {
   const lq = Number(currentTelemetry?.lq);
   const hasLq = hasLink && Number.isFinite(lq) && lq >= 0;
 
-  // Dynamic trail polyline from telemetry history records
+  // Dynamic trail polyline from telemetry history records (real GPS only)
   const flightTrail = telemetryHistory
-    .filter(t => t.altitude > 0.5)
-    .map(t => [t.latitude, t.longitude]);
+    .filter(t => t.altitude > 0.5 && isValidGps(t.latitude, t.longitude))
+    .map(t => [Number(t.latitude), Number(t.longitude)]);
 
-  // Handle re-center toggles manually
+  // Handle re-center button
   const triggerRecenterDrone = () => {
-    setTargetHome(false);
     setTargetDrone(true);
+    setTimeout(() => setTargetDrone(false), 1000);
   };
-
-  const triggerRecenterHome = () => {
-    setTargetDrone(false);
-    setTargetHome(true);
-  };
-
-  // Reset recenter flags when map is scrolled by user
-  useEffect(() => {
-    if (targetDrone || targetHome) {
-      const timer = setTimeout(() => {
-        setTargetDrone(false);
-        setTargetHome(false);
-      }, 1000);
-      return () => clearTimeout(timer);
-    }
-  }, [targetDrone, targetHome]);
 
   return (
     <div className="space-y-6">
@@ -155,8 +126,8 @@ export default function MapTracking() {
       {/* Map Widget container */}
       <div className="glass-panel p-2 rounded-2xl border border-amber-500/15 overflow-hidden h-[550px] relative">
         <MapContainer 
-          center={dronePosition} 
-          zoom={17} 
+          center={[0, 0]}
+          zoom={2} 
           className="w-full h-full rounded-xl z-0"
           zoomControl={true}
         >
@@ -169,19 +140,16 @@ export default function MapTracking() {
           {/* Map re-centering agent controller */}
           <MapController 
             targetDrone={targetDrone} 
-            targetHome={targetHome} 
             dronePosition={dronePosition} 
-            homePosition={HOME_COORDINATE}
           />
 
-          {/* GCS Base Station location Marker */}
-          <Marker position={HOME_COORDINATE} icon={createHomeIcon()} />
-
-          {/* Moving Drone telemetry Marker */}
-          <Marker 
-            position={dronePosition} 
-            icon={createDroneIcon(heading, droneState)} 
-          />
+          {/* Moving Drone telemetry Marker (only after real GPS fix) */}
+          {dronePosition && (
+            <Marker 
+              position={dronePosition} 
+              icon={createDroneIcon(heading, droneState)} 
+            />
+          )}
 
           {/* Flight history trail path */}
           {flightTrail.length > 1 && (
@@ -198,17 +166,11 @@ export default function MapTracking() {
         <div className="absolute bottom-6 left-6 z-[1000] flex gap-2">
           <button
             onClick={triggerRecenterDrone}
-            className="p-3 bg-white/95 hover:bg-white text-stone-700 hover:text-amber-600 rounded-xl shadow-md border border-amber-500/10 flex items-center justify-center transition-all cursor-pointer"
-            title="Locate Active Drone"
+            disabled={!hasGps}
+            className="p-3 bg-white/95 hover:bg-white text-stone-700 hover:text-amber-600 rounded-xl shadow-md border border-amber-500/10 flex items-center justify-center transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            title={hasGps ? "Locate Active Drone" : "Waiting for real GPS fix"}
           >
             <Crosshair size={18} className={targetDrone ? "animate-pulse text-amber-500" : ""} />
-          </button>
-          <button
-            onClick={triggerRecenterHome}
-            className="p-3 bg-white/95 hover:bg-white text-stone-700 hover:text-amber-600 rounded-xl shadow-md border border-amber-500/10 flex items-center justify-center transition-all cursor-pointer"
-            title="Locate GCS Home Station"
-          >
-            <Home size={18} className={targetHome ? "animate-pulse text-amber-500" : ""} />
           </button>
         </div>
 
@@ -255,11 +217,11 @@ export default function MapTracking() {
             {/* GPS coordinates */}
             <div className="flex justify-between border-b border-white/5 pb-1.5">
               <span className="text-stone-400 font-medium">Latitude:</span>
-              <span className="font-mono font-bold text-white">{(currentTelemetry?.latitude || 0).toFixed(6)}</span>
+              <span className="font-mono font-bold text-white">{hasGps ? Number(currentTelemetry.latitude).toFixed(6) : "—"}</span>
             </div>
             <div className="flex justify-between border-b border-white/5 pb-1.5">
               <span className="text-stone-400 font-medium">Longitude:</span>
-              <span className="font-mono font-bold text-white">{(currentTelemetry?.longitude || 0).toFixed(6)}</span>
+              <span className="font-mono font-bold text-white">{hasGps ? Number(currentTelemetry.longitude).toFixed(6) : "—"}</span>
             </div>
 
             {/* Speed & Altitude */}
@@ -301,6 +263,18 @@ export default function MapTracking() {
                   }`}
                   style={{ width: `${hasBattery ? Math.max(0, Math.min(100, batteryPct)) : 0}%` }}
                 ></div>
+              </div>
+              <div className="flex justify-between items-center mt-1.5 text-[10px] font-mono text-stone-300">
+                <span>
+                  {Number.isFinite(Number(currentTelemetry?.voltage)) && Number(currentTelemetry?.voltage) > 0
+                    ? `${Number(currentTelemetry.voltage).toFixed(2)} V`
+                    : "— V"}
+                </span>
+                <span>
+                  {Number.isFinite(Number(currentTelemetry?.current))
+                    ? `${Number(currentTelemetry.current).toFixed(1)} A`
+                    : "— A"}
+                </span>
               </div>
             </div>
 

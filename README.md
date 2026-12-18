@@ -15,7 +15,10 @@ Aero-Link adalah Ground Control Station (GCS) berbasis web generasi berikutnya d
 | 📡 **Real-time Telemetry** | Grafik analitik live untuk kecepatan, ketinggian, level baterai, dan kualitas sinyal LoRa. |
 | 🎮 **GCS Command Console** | Kontrol penerbangan langsung (ARM, DISARM, TAKEOFF, LAND) melalui saluran WebSocket. |
 | ✈️ **Mission Planner** | Antarmuka klik-untuk-tambah waypoint pada peta dengan manajemen altitude dan urutan penerbangan. |
-| 🔌 **SITL & Hardware** | Terintegrasi dengan ArduCopter SITL dan hardware Pixhawk melalui protokol MAVLink dan radio LoRa. |
+| 🌐 **WiFi Telemetry (UDP)** | Bridge mendukung modul WiFi UDP (`--udp-port 14550` atau `--port udpin:0.0.0.0:14550` / `udpout:IP:14550`). |
+| 🔋 **Battery Current & Calibration** | Tegangan, arus (A), dan kalibrasi power module (`BATT_MONITOR`, `BATT_VOLT_MULT`, `BATT_AMP_PERVLT`) langsung dari GCS. |
+| 📦 **Flight Blackbox** | Perekaman sampel 1 Hz saat ARMED, tersimpan ke database saat DISARM, dapat diunduh CSV. |
+| 🔌 **SITL & Hardware** | Terintegrasi dengan ArduCopter SITL dan hardware Pixhawk melalui protokol MAVLink dan radio LoRa/WiFi. |
 
 ---
 
@@ -90,9 +93,20 @@ python pixhawk_bridge.py --port COM8 --baud 57600 --url http://127.0.0.1:8000
 # Atau menghubungkan ke server VPS produksi
 python pixhawk_bridge.py --port COM8 --baud 57600 --url http://<IP_VPS_ANDA>
 ```
-* Mendukung streaming telemetri penuh (Attitude, GPS, VFR HUD, Baterai, RSSI/SNR asli).
+* Mendukung streaming telemetri penuh (Attitude, GPS, VFR HUD, Baterai tegangan/arus, RSSI/SNR asli).
+* Power module diinisialisasi otomatis oleh bridge (`BATT_MONITOR=4`, `BATT_VOLT_MULT=10.1`, `BATT_AMP_PERVLT=17.0`, `BATT_CAPACITY=5200`) — tidak wajib menjalankan Mission Planner lebih dulu.
 * Sinkronisasi upload waypoint interaktif langsung dari Web GCS ke EEPROM Pixhawk.
-* Logging terminal live dan penyimpanan sesi otomatis ke database Flight Logs saat drone DISARM.
+* Logging terminal live, log perubahan mode RC, dan blackbox 1 Hz yang tersimpan ke database Flight Logs saat drone DISARM.
+
+Opsi bridge penting:
+```bash
+python pixhawk_bridge.py --port COM8 --url http://127.0.0.1:8000
+python pixhawk_bridge.py --udp-port 14550 --url http://127.0.0.1:8000          # WiFi UDP
+python pixhawk_bridge.py --port udpout:192.168.4.1:14550 --url http://127.0.0.1:8000
+python pixhawk_bridge.py --port COM8 --takeoff-alt 5 --allow-no-gps           # darurat tanpa 3D fix
+```
+* `--takeoff-alt`: target altitude TAKEOFF (default 5 m). TAKEOFF menolak jika GPS belum 3D fix kecuali `--allow-no-gps`.
+* `--batt-volt-mult`, `--batt-amp-pervlt`, `--batt-capacity`, `--batt-monitor`, `--batt-cells`, `--no-power-init`: inisialisasi/kalibrasi power module.
 
 #### B. Simulasi SITL (ArduCopter)
 ```bash

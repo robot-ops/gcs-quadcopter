@@ -175,18 +175,22 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       // frame can flip the GCS into "disarmed" or back mid-flight.
       const autopilot = view.getUint8(5);
       if (autopilot === 8 /* MAV_AUTOPILOT_INVALID */) break;
+      const customMode = view.getUint32(0, true);
       const baseMode = view.getUint8(6);
       const armed = (baseMode & 128) !== 0;
-      onStatus?.({ armed });
+      const modeName = Object.keys(COPTER_MODES).find((k) => COPTER_MODES[k] === customMode) || `MODE_${customMode}`;
+      onStatus?.({ armed, flightMode: modeName });
       break;
     }
-    case 1: { // SYS_STATUS (v2 may truncate trailing 0s after voltage_battery)
+    case 1: { // SYS_STATUS (wire order: voltage@14, current@16, ..., battery_remaining@30)
       if (payload.byteLength < 16) break;
       const v = padView(payload, 31);
       const voltageMv = v.getUint16(14, true);
+      const currentCa = v.getInt16(16, true);
       const battery = payload.byteLength >= 31 ? v.getInt8(30) : -1;
       const patch = {};
       if (battery >= 0 && battery <= 100) patch.battery = battery;
+      if (currentCa >= 0 && currentCa < 32767) patch.current = Number((currentCa / 100).toFixed(2));
       if (voltageMv > 0 && voltageMv !== 0xffff) {
         patch.voltage = Number((voltageMv / 1000).toFixed(2));
         if (patch.battery === undefined) {
@@ -197,7 +201,7 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
       if (Object.keys(patch).length) onTelemetry?.(patch);
       break;
     }
-    case 147: { // BATTERY_STATUS (v2 may truncate trailing 0s)
+    case 147: { // BATTERY_STATUS (wire order: voltages[10]@10, current@30, remaining@35)
       if (payload.byteLength < 12) break;
       const v = padView(payload, 36);
       const patch = {};
@@ -206,6 +210,8 @@ function parseMavlinkPayload(msgId, payload, onTelemetry, onStatus) {
         const cellMv = v.getUint16(10 + i * 2, true);
         if (cellMv > 0 && cellMv !== 0xffff) totalMv += cellMv;
       }
+      const currentCa = payload.byteLength >= 32 ? v.getInt16(30, true) : -1;
+      if (currentCa >= 0 && currentCa < 32767) patch.current = Number((currentCa / 100).toFixed(2));
       const remaining = payload.byteLength >= 36 ? v.getInt8(35) : -1;
       if (remaining >= 0 && remaining <= 100) patch.battery = remaining;
       if (totalMv > 0) {
@@ -472,9 +478,10 @@ export async function connectWebSerial({
       const map = {
         ARM: [400, [1]],
         DISARM: [400, [0]],
-        TAKEOFF: [22, [0, 0, 0, 0, 0, 0, 10]],
         LAND: [21, []],
         RTL: [20, []],
+        START_MISSION: [176, [1, COPTER_MODES.AUTO]],
+        AUTO: [176, [1, COPTER_MODES.AUTO]],
       };
       // Emergency takeover: ArduCopter ignores roll/pitch/throttle sticks while
       // in AUTO, so the only way to hand control back to the pilot is a MODE
@@ -482,10 +489,22 @@ export async function connectWebSerial({
       // and the ArduCopter custom_mode id does exactly what the FC's mode
       // switch does over the air.
       const copterMode = COPTER_MODES[cmd === "TAKEOVER" || cmd === "FORCE_MANUAL" || cmd === "MANUAL" ? "LOITER" : cmd];
-      const entry = map[cmd] || (copterMode !== undefined ? [176, [1, copterMode]] : null);
-      if (!entry) return false;
       const w = port.writable.getWriter();
       try {
+        if (cmd === "TAKEOFF") {
+          // ArduCopter only accepts NAV_TAKEOFF in GUIDED. Firing the takeoff
+          // while still in STABILIZE made the copter hop and drift; switch
+          // mode first, give the FC time to ACK it, then send the takeoff.
+          await w.write(buildCommandLongPacket(176, [1, COPTER_MODES.GUIDED], txSeq++));
+          await new Promise((r) => setTimeout(r, 300));
+          await w.write(buildCommandLongPacket(22, [0, 0, 0, 0, 0, 0, 10], txSeq++));
+          return true;
+        }
+        if (cmd === "SET_BATT_CALIBRATION" || cmd === "INIT_POWER_MODULE") {
+          return false;
+        }
+        const entry = map[cmd] || (copterMode !== undefined ? [176, [1, copterMode]] : null);
+        if (!entry) return false;
         await w.write(buildCommandLongPacket(entry[0], entry[1], txSeq++));
         return true;
       } finally {

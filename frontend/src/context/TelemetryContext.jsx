@@ -12,7 +12,9 @@ const DEFAULT_SETTINGS = {
   batteryThreshold: 20,
   rssiThreshold: -90,
   rollOffset: 0.0,
-  pitchOffset: 0.0
+  pitchOffset: 0.0,
+  voltageOffset: 0.0,   // battery voltage trim (V) added in the GCS display
+  currentScale: 1.0     // battery current multiplier applied in the GCS display
 };
 
 function loadSavedSettings() {
@@ -56,20 +58,24 @@ function formatDbFlightLog(log) {
     duration: mins > 0 ? `${mins}m ${secs}s` : `${secs}s`,
     max_alt: `${(log.max_altitude || 0).toFixed(1)} m`,
     avg_speed: `${(log.avg_speed || 0).toFixed(1)} m/s`,
+    min_voltage: log.min_voltage,
+    max_current: log.max_current,
+    sample_count: log.sample_count || 0,
     status: "Completed"
   };
 }
 
 const DEFAULT_TELEMETRY = {
   drone_id: 1,
-  latitude: -6.2088,
-  longitude: 106.8456,
+  latitude: 0.0, // 0,0 = no GPS fix yet; never show a fake/default location
+  longitude: 0.0,
   altitude: 0.0,
   roll: 0.0,
   pitch: 0.0,
   yaw: 0.0,
   battery: -1, // -1 = unknown until the FC reports a valid percentage
   voltage: null,
+  current: null,
   speed: 0.0,
   rssi: 0, // 0 = unknown (RSSI dBm is always negative when a link is present)
   snr: 0.0,
@@ -104,12 +110,7 @@ export function TelemetryProvider({ children }) {
   const [droneState, setDroneState] = useState("DISARMED"); // DISARMED, ARMED, TAKEOFF, FLYING, LANDING
   const [activeDroneId, setActiveDroneId] = useState(1);
   const [useSimulation, setUseSimulationState] = useState(loadPersistedSimulation);
-  const [waypoints, setWaypoints] = useState([
-    { lat: -6.2088, lng: 106.8456, seq: 1, alt: 15.0 },
-    { lat: -6.2078, lng: 106.8466, seq: 2, alt: 15.0 },
-    { lat: -6.2068, lng: 106.8456, seq: 3, alt: 15.0 },
-    { lat: -6.2078, lng: 106.8446, seq: 4, alt: 15.0 }
-  ]);
+  const [waypoints, setWaypoints] = useState([]);
   const [targetWaypointIndex, setTargetWaypointIndex] = useState(0);
   const [settings, setSettings] = useState(loadSavedSettings);
   const socketRef = useRef(null);
@@ -118,8 +119,8 @@ export function TelemetryProvider({ children }) {
   // The simulator effect re-runs whenever the flight state changes, so keep the
   // simulated position/attitude in a ref; otherwise the drone teleports home.
   const simStateRef = useRef({
-    lat: DEFAULT_TELEMETRY.latitude,
-    lng: DEFAULT_TELEMETRY.longitude,
+    lat: 0,
+    lng: 0,
     alt: 0,
     battery: 100,
     speed: 0,
@@ -132,6 +133,7 @@ export function TelemetryProvider({ children }) {
   const [serialBaudRate, setSerialBaudRateState] = useState(loadPersistedBaudRate);
   const [missionUploadStatus, setMissionUploadStatus] = useState("idle");
   const missionUploadTimerRef = useRef(null);
+  const lastSerialModeRef = useRef(null);
 
   // Keep the simulator/live choice and baud rate across reloads.
   const setUseSimulation = (value) => {
@@ -176,6 +178,22 @@ export function TelemetryProvider({ children }) {
     });
   };
 
+  // Display-side battery calibration trims. Hardware calibration lives on the
+  // FC (BATT_VOLT_MULT / BATT_AMP_PERVLT, written from Settings).
+  const applyBatteryCalibration = (tel) => {
+    if (!tel || typeof tel !== "object") return tel;
+    const next = { ...tel };
+    const voltage = Number(next.voltage);
+    if (Number.isFinite(voltage) && voltage > 0) {
+      next.voltage = Number(Math.max(0, voltage + (Number(settings.voltageOffset) || 0)).toFixed(2));
+    }
+    const current = Number(next.current);
+    if (Number.isFinite(current)) {
+      next.current = Number((current * (Number(settings.currentScale) || 1)).toFixed(2));
+    }
+    return next;
+  };
+
   useEffect(() => () => {
     if (missionUploadTimerRef.current) {
       clearTimeout(missionUploadTimerRef.current);
@@ -185,24 +203,32 @@ export function TelemetryProvider({ children }) {
   const connectSerial = async (baudOverride, portOverride) => {
     const baud = baudOverride ?? serialBaudRate;
     try {
+      lastSerialModeRef.current = null;
       setUseSimulation(false);
       const conn = await connectWebSerial({
         baudRate: baud,
         port: portOverride,
         onTelemetry: (patch) => {
           setCurrentTelemetry((prev) => {
-            const next = normalizeTelemetry({ ...prev, ...patch, created_at: new Date().toISOString() });
+            const next = applyBatteryCalibration(
+              normalizeTelemetry({ ...prev, ...patch, created_at: new Date().toISOString() })
+            );
             setTelemetryHistory((h) => [...h.slice(-59), next]);
             return next;
           });
         },
-        onStatus: ({ armed, commandAck, statusText }) => {
+        onStatus: ({ armed, commandAck, statusText, flightMode }) => {
           if (typeof armed === "boolean") {
             setDroneState((prev) => {
               if (armed && prev === "DISARMED") return "ARMED";
               if (!armed && prev !== "DISARMED") return "DISARMED";
               return prev;
             });
+          }
+          if (flightMode && flightMode !== lastSerialModeRef.current) {
+            const prev = lastSerialModeRef.current || "UNKNOWN";
+            lastSerialModeRef.current = flightMode;
+            addEventLog(`[RC] Flight Mode ${prev} -> ${flightMode} (sinyal RC/saklar mode)`, "system");
           }
           if (commandAck) {
             const { cmdId, result } = commandAck;
@@ -303,11 +329,11 @@ export function TelemetryProvider({ children }) {
       try {
         const latest = await getLatestTelemetry(activeDroneId);
         if (latest) {
-          setCurrentTelemetry(normalizeTelemetry(latest));
+          setCurrentTelemetry(applyBatteryCalibration(normalizeTelemetry(latest)));
         }
         const history = await getTelemetryHistory(activeDroneId, 40);
         if (history && history.length > 0) {
-          setTelemetryHistory(history.reverse().map(normalizeTelemetry));
+          setTelemetryHistory(history.reverse().map((t) => applyBatteryCalibration(normalizeTelemetry(t))));
         }
         const savedMission = await getLatestMissionApi(activeDroneId);
         if (savedMission && savedMission.waypoints && savedMission.waypoints.length > 0) {
@@ -354,12 +380,12 @@ export function TelemetryProvider({ children }) {
           try {
             const msg = JSON.parse(event.data);
             if (msg.event === "telemetry" && msg.data) {
-              const tel = normalizeTelemetry({
+              const tel = applyBatteryCalibration(normalizeTelemetry({
                 ...msg.data,
                 roll: parseFloat(((msg.data.roll || 0) + (settings.rollOffset || 0)).toFixed(1)),
                 pitch: parseFloat(((msg.data.pitch || 0) + (settings.pitchOffset || 0)).toFixed(1)),
                 created_at: msg.data.created_at || new Date().toISOString()
-              });
+              }));
               setCurrentTelemetry(tel);
               setTelemetryHistory(prev => {
                 const next = [...prev, tel];
@@ -442,7 +468,7 @@ export function TelemetryProvider({ children }) {
         socketRef.current = null;
       }
     };
-  }, [useSimulation, settings.wsUrl, settings.rollOffset, settings.pitchOffset, activeDroneId]);
+  }, [useSimulation, settings.wsUrl, settings.rollOffset, settings.pitchOffset, settings.voltageOffset, settings.currentScale, activeDroneId]);
 
 
 
@@ -551,6 +577,7 @@ export function TelemetryProvider({ children }) {
         battery: Math.round(sim.battery),
         // 3S pack approximation so the demo shows a plausible voltage.
         voltage: Number(((3.0 + (sim.battery / 100) * 1.2) * 3).toFixed(2)),
+        current: Number((droneState === "FLYING" || droneState === "TAKEOFF" ? 9.5 : 0.4).toFixed(1)),
         speed: parseFloat(sim.speed.toFixed(2)),
         rssi: Math.round(-45 + Math.sin(sim.angle) * 5 - (droneState === "FLYING" ? 10 : 0)),
         snr: parseFloat((15.4 + Math.cos(sim.angle) * 2).toFixed(1)),
@@ -572,8 +599,8 @@ export function TelemetryProvider({ children }) {
     };
   }, [droneState, useSimulation, activeDroneId, waypoints, targetWaypointIndex]);
 
-  const commandDrone = (cmd) => {
-    console.log(`Drone command sent: ${cmd}`);
+  const commandDrone = (cmd, extra = undefined) => {
+    console.log(`Drone command sent: ${cmd}`, extra || "");
     addEventLog(`[GCS] Transmitting command: ${cmd}...`, "system");
     if (useSimulation) {
       if (cmd === "ARM") {
@@ -599,7 +626,7 @@ export function TelemetryProvider({ children }) {
       if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
         socketRef.current.send(JSON.stringify({
           event: "command",
-          data: { command: cmd }
+          data: { command: cmd, ...(extra || {}) }
         }));
       } else {
         console.warn("WebSocket not connected. Cannot send command.");

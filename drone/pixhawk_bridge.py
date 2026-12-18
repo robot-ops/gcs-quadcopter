@@ -27,6 +27,23 @@ USERNAME = os.getenv("GCS_USERNAME", "admin")
 PASSWORD = os.getenv("GCS_PASSWORD", "admin123")
 DRONE_ID = 1
 
+# Power module defaults. ArduCopter ships BATT_MONITOR=0, so until Mission
+# Planner runs its battery wizard the FC reports NO voltage/current at all.
+# The bridge writes these itself so the GCS works without Mission Planner.
+POWER_MODULE_DEFAULTS = {
+    "BATT_MONITOR": 4.0,       # 4 = analog voltage + current
+    "BATT_VOLT_PIN": 2.0,      # Pixhawk 2.4.8 power port
+    "BATT_CURR_PIN": 3.0,
+    "BATT_VOLT_MULT": 10.1,    # 3DR/Holybro PM default
+    "BATT_AMP_PERVLT": 17.0,   # 3DR/Holybro PM default
+    "BATT_CAPACITY": 5200.0,   # mAh
+}
+
+# Blackbox: one sample per second while armed, capped so a long flight cannot
+# exhaust RAM. ~5.5 h at 1 Hz.
+BLACKBOX_MAX_SAMPLES = 20000
+BLACKBOX_INTERVAL = 1.0
+
 # Shared state
 shared_context = {
     "token": "",
@@ -43,6 +60,24 @@ shared_context = {
     "max_alt": 0.0,
     "speed_sum": 0.0,
     "speed_count": 0,
+    # --- power module / battery calibration ---
+    "batt": dict(POWER_MODULE_DEFAULTS),
+    "batt_cells": 3,
+    "batt_params_seen": {},
+    # --- takeoff safety ---
+    "allow_no_gps": False,
+    "takeoff_alt": 5.0,
+    # MAVLink writes are serialised through the reader thread: pymavlink is not
+    # thread-safe, and a command sent from the asyncio task at the same time as
+    # a mission item corrupts the sequence numbers.
+    "command_queue": [],
+    "mission_upload_request": None,
+    "mission_upload_last_progress": 0.0,
+    # --- blackbox flight recorder ---
+    "blackbox": [],
+    "blackbox_last_at": 0.0,
+    "min_voltage": None,
+    "max_current": 0.0,
     "gps_fix": 0,
     "gps_sats": 0,
     "gps_hdop": 99.9,
@@ -61,6 +96,18 @@ shared_context = {
 # Queue untuk mengirim event log ke frontend lewat WebSocket
 ws_outgoing_queue = []
 ws_queue_lock = threading.Lock()
+command_lock = threading.Lock()
+
+def queue_command(cmd, data=None):
+    """Queue a MAVLink command for the reader thread (only writer thread)."""
+    with command_lock:
+        shared_context["command_queue"].append({"command": cmd, "data": data or {}})
+
+def take_command():
+    with command_lock:
+        if shared_context["command_queue"]:
+            return shared_context["command_queue"].pop(0)
+    return None
 
 def normalize_heading(degrees):
     """MAVLink yaw is -180..180; compass headings must be 0..359.9."""
@@ -115,6 +162,83 @@ def apply_battery_fallback():
         if estimated is not None:
             telemetry_data["battery"] = float(estimated)
 
+def configure_power_module(master, overrides=None):
+    """Enable/calibrate the analog power module on the flight controller.
+
+    ArduCopter defaults BATT_MONITOR to 0 (disabled), which is exactly why the
+    pack voltage/current only appear after Mission Planner's battery wizard has
+    run once. Writing the params here removes that dependency.
+    """
+    params = dict(shared_context.get("batt") or POWER_MODULE_DEFAULTS)
+    params.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    shared_context["batt"] = params
+
+    # BATT_MONITOR first: the FC ignores the pin/multiplier params while the
+    # monitor is disabled.
+    set_pixhawk_param(master, "BATT_MONITOR", params["BATT_MONITOR"], mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
+    for name in ("BATT_VOLT_PIN", "BATT_CURR_PIN", "BATT_VOLT_MULT",
+                 "BATT_AMP_PERVLT", "BATT_CAPACITY"):
+        set_pixhawk_param(master, name, params[name], mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
+
+    queue_web_log(
+        "[PIXHAWK] Power module enabled: BATT_MONITOR=4, "
+        f"VOLT_MULT={params['BATT_VOLT_MULT']}, "
+        f"AMP_PERVLT={params['BATT_AMP_PERVLT']}, "
+        f"CAPACITY={int(params['BATT_CAPACITY'])}mAh. "
+        "Reboot the FC if voltage still reads 0 (pin changes need a reboot).",
+        "system"
+    )
+    request_battery_params(master)
+
+def request_battery_params(master):
+    for name in ("BATT_MONITOR", "BATT_VOLT_MULT", "BATT_AMP_PERVLT",
+                 "BATT_CAPACITY", "BATT_VOLT_PIN", "BATT_CURR_PIN",
+                 "BATT_ARM_VOLT", "BATT_CRT_VOLT"):
+        request_param(master, name)
+
+def request_battery_stream(master):
+    """Ask for BATTERY_STATUS/SYS_STATUS at 2 Hz.
+
+    EXTENDED_STATUS does not include BATTERY_STATUS on every ArduPilot build, so
+    current (A) never arrives without this explicit interval request.
+    """
+    try:
+        for msg_id in (mavutil.mavlink.MAVLINK_MSG_ID_BATTERY_STATUS,
+                       mavutil.mavlink.MAVLINK_MSG_ID_SYS_STATUS):
+            master.mav.command_long_send(
+                master.target_system,
+                master.target_component,
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                0,
+                msg_id,
+                500000,  # microseconds -> 2 Hz
+                0, 0, 0, 0, 0
+            )
+    except Exception as e:
+        print(f"[!] Gagal request battery stream: {e}")
+
+def log_battery_config():
+    seen = shared_context.get("batt_params_seen") or {}
+    if not seen:
+        return
+    queue_web_log(
+        "[PIXHAWK] Battery config: "
+        f"MONITOR={seen.get('BATT_MONITOR', '?')} "
+        f"VOLT_MULT={seen.get('BATT_VOLT_MULT', '?')} "
+        f"AMP_PERVLT={seen.get('BATT_AMP_PERVLT', '?')} "
+        f"CAPACITY={seen.get('BATT_CAPACITY', '?')}mAh",
+        "system"
+    )
+
+def record_battery_extremes():
+    voltage = telemetry_data.get("voltage")
+    current = telemetry_data.get("current")
+    if voltage and voltage > 0:
+        prev = shared_context.get("min_voltage")
+        shared_context["min_voltage"] = voltage if prev is None else min(prev, voltage)
+    if current and current > 0:
+        shared_context["max_current"] = max(shared_context.get("max_current", 0.0), current)
+
 def queue_web_log(text, log_type="info", drone_state=None, mission_upload_status=None):
     data = {
         "text": text,
@@ -138,6 +262,7 @@ telemetry_data = {
     "yaw": 0.0,
     "battery": -1.0,
     "voltage": None,
+    "current": None,
     "speed": 0.0,
     "rssi": 0,
     "snr": 0.0,
@@ -279,6 +404,188 @@ def arm_disarm(master, arm: bool, force: bool = True):
             "warn",
             "ARMED"
         )
+
+def start_takeoff(master, alt=None):
+    """Arm -> GUIDED -> NAV_TAKEOFF, one confirmed step at a time.
+
+    The old code fired GUIDED and NAV_TAKEOFF back-to-back. If the FC had not
+    switched mode yet (or refused GUIDED because GPS was not 3D-fixed) the
+    takeoff was ignored or ran in a mode that cannot hold position: the copter
+    hops, then drifts and the motors fight.
+
+    The steps are advanced from the MAVLink reader loop (advance_takeoff) so the
+    thread reading HEARTBEAT/PARAM_VALUE is never blocked waiting on itself.
+    """
+    try:
+        target_alt = float(alt if alt is not None else shared_context.get("takeoff_alt") or 5.0)
+    except (TypeError, ValueError):
+        target_alt = 5.0
+    target_alt = max(2.0, min(50.0, target_alt))
+
+    if not shared_context["allow_no_gps"] and int(shared_context.get("gps_fix") or 0) < 3:
+        queue_web_log(
+            "[GCS] TAKEOFF DITOLAK: GPS belum 3D fix "
+            f"(fix={shared_context.get('gps_fix')}, sat={shared_context.get('gps_sats')}). "
+            "GUIDED tidak bisa menahan posisi tanpa 3D fix -> drone akan melayang/maju. "
+            "Tunggu 3D fix atau jalankan bridge dengan --allow-no-gps.",
+            "warn",
+            "ARMED" if shared_context["armed"] else "DISARMED"
+        )
+        return False
+
+    now = time.monotonic()
+    seq = {"alt": target_alt, "step": "arm", "since": now}
+    shared_context["takeoff_seq"] = seq
+    if not shared_context["armed"]:
+        # Non-forced arm: PreArm checks must pass. A forced arm on a bench is
+        # exactly how an uncalibrated copter ends up hopping and flipping.
+        arm_disarm(master, True, force=False)
+    else:
+        seq["step"] = "guided"
+        set_arducopter_mode(master, "GUIDED")
+    return True
+
+def advance_takeoff(master):
+    seq = shared_context.get("takeoff_seq")
+    if not seq:
+        return
+    now = time.monotonic()
+    elapsed = now - seq["since"]
+    if seq["step"] == "arm":
+        if shared_context["armed"]:
+            seq["step"] = "guided"
+            seq["since"] = now
+            set_arducopter_mode(master, "GUIDED")
+            queue_web_log("[GCS] TAKEOFF: ARMED terkonfirmasi, pindah ke mode GUIDED...", "system", "ARMED")
+        elif elapsed > 5.0:
+            shared_context["takeoff_seq"] = None
+            queue_web_log(
+                "[GCS] TAKEOFF dibatalkan: FC tidak mau ARM. Cek pesan PreArm "
+                "di terminal (kalibrasi, RC, battery failsafe).",
+                "warn",
+                "DISARMED"
+            )
+    elif seq["step"] == "guided":
+        if shared_context["flight_mode"] == "GUIDED":
+            shared_context["takeoff_seq"] = None
+            target_alt = seq["alt"]
+            lat = telemetry_data.get("latitude") or 0.0
+            lon = telemetry_data.get("longitude") or 0.0
+            master.mav.command_long_send(
+                master.target_system,
+                master.target_component,
+                mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
+                0,
+                0, 0, 0, 0,
+                lat, lon,
+                target_alt
+            )
+            print(f"[+] Command NAV_TAKEOFF ({target_alt:.1f}m) dikirim dari posisi {lat:.6f},{lon:.6f}.")
+            queue_web_log(
+                f"[GCS] TAKEOFF -> GUIDED, target {target_alt:.1f}m. "
+                "Tunggu sampai altitude stabil sebelum ganti mode.",
+                "info",
+                "TAKEOFF"
+            )
+        elif elapsed > 3.0:
+            shared_context["takeoff_seq"] = None
+            queue_web_log(
+                f"[GCS] TAKEOFF dibatalkan: mode GUIDED tidak aktif "
+                f"(masih {shared_context['flight_mode']}).",
+                "warn",
+                "ARMED"
+            )
+
+def start_blackbox_session():
+    shared_context["blackbox"] = []
+    shared_context["blackbox_last_at"] = 0.0
+    shared_context["min_voltage"] = None
+    shared_context["max_current"] = 0.0
+
+def record_blackbox_sample():
+    """Append one 1 Hz snapshot while armed (the GCS 'blackbox')."""
+    if not shared_context.get("flight_start_time"):
+        return
+    now = time.monotonic()
+    if now - shared_context.get("blackbox_last_at", 0.0) < BLACKBOX_INTERVAL:
+        return
+    shared_context["blackbox_last_at"] = now
+    samples = shared_context.get("blackbox")
+    if samples is None or len(samples) >= BLACKBOX_MAX_SAMPLES:
+        return
+    samples.append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "latitude": telemetry_data.get("latitude"),
+        "longitude": telemetry_data.get("longitude"),
+        "altitude": telemetry_data.get("altitude"),
+        "roll": telemetry_data.get("roll"),
+        "pitch": telemetry_data.get("pitch"),
+        "yaw": telemetry_data.get("yaw"),
+        "speed": telemetry_data.get("speed"),
+        "battery": telemetry_data.get("battery"),
+        "voltage": telemetry_data.get("voltage"),
+        "current": telemetry_data.get("current"),
+        "rssi": telemetry_data.get("rssi"),
+        "flight_mode": shared_context.get("flight_mode"),
+    })
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    radius = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(a))
+
+def blackbox_distance(samples):
+    total = 0.0
+    for prev, cur in zip(samples, samples[1:]):
+        try:
+            if prev["latitude"] and cur["latitude"]:
+                total += haversine_m(prev["latitude"], prev["longitude"],
+                                     cur["latitude"], cur["longitude"])
+        except (TypeError, KeyError):
+            continue
+    return round(total, 2)
+
+def save_flight_session(http_session):
+    """Persist the flight (aggregate + 1 Hz blackbox samples) on DISARM."""
+    start_dt = shared_context.get("flight_start_time")
+    if not start_dt:
+        return
+    samples = list(shared_context.get("blackbox") or [])
+    end_dt = datetime.now(timezone.utc)
+    avg_spd = round(shared_context["speed_sum"] / max(1, shared_context["speed_count"]), 2)
+    payload = {
+        "drone_id": DRONE_ID,
+        "start_time": start_dt.isoformat(),
+        "end_time": end_dt.isoformat(),
+        "max_altitude": round(shared_context.get("max_alt", 0.0), 2),
+        "avg_speed": avg_spd,
+        "distance": blackbox_distance(samples) or round(
+            avg_spd * (end_dt - start_dt).total_seconds(), 2
+        ),
+        "min_voltage": shared_context.get("min_voltage"),
+        "max_current": shared_context.get("max_current"),
+        "samples": samples,
+    }
+    shared_context["flight_start_time"] = None
+    if not shared_context["token"]:
+        return
+    try:
+        http_session.post(
+            f"{shared_context['backend_url']}/api/v1/flight-logs",
+            json=payload,
+            headers=shared_context["headers"],
+            timeout=8.0
+        )
+        queue_web_log(
+            f"[GCS] Flight session saved to database ({len(samples)} blackbox samples).",
+            "info"
+        )
+    except Exception as exc:
+        print(f"[!] Gagal menyimpan flight log: {exc}")
+
 def start_mission_upload(master, waypoints):
     """
     Memulai protokol MAVLink Mission Upload secara asynchronous.
@@ -291,6 +598,7 @@ def start_mission_upload(master, waypoints):
     shared_context["uploading_mission"] = True
     shared_context["mission_upload_phase"] = "clearing"
     shared_context["mission_upload_started_at"] = time.monotonic()
+    shared_context["mission_upload_last_progress"] = time.monotonic()
     total_count = len(waypoints) + 1  # Index 0 adalah Home Location / Takeoff
     print(f"\n[MISSION] Memulai upload {len(waypoints)} waypoint ke Pixhawk (Total item: {total_count})...")
     queue_web_log(f"[GCS] Uploading {len(waypoints)} waypoints to Pixhawk EEPROM...", "system", mission_upload_status="pending")
@@ -308,10 +616,31 @@ def start_mission_upload(master, waypoints):
             "warn"
         )
 
+def send_mission_count(master):
+    """Move to the 'uploading' phase and announce the item count."""
+    total_count = len(shared_context["pending_waypoints"]) + 1
+    shared_context["mission_upload_phase"] = "uploading"
+    shared_context["mission_upload_last_progress"] = time.monotonic()
+    try:
+        master.mav.mission_count_send(
+            master.target_system,
+            master.target_component,
+            total_count,
+            mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        )
+        print(f"[MISSION] Sending {total_count} mission items.")
+    except Exception as exc:
+        finish_mission_upload(
+            "error",
+            f"[GCS] Failed to send mission count: {exc}",
+            "warn"
+        )
+
 def finish_mission_upload(status, message, log_type):
     shared_context["uploading_mission"] = False
     shared_context["mission_upload_phase"] = None
     shared_context["mission_upload_started_at"] = None
+    shared_context["mission_upload_last_progress"] = 0.0
     shared_context["pending_waypoints"] = []
     queue_web_log(message, log_type, mission_upload_status=status)
 
@@ -325,24 +654,7 @@ def handle_mission_ack(master, msg):
                 "warn"
             )
             return
-
-        total_count = len(shared_context["pending_waypoints"]) + 1
-        shared_context["mission_upload_phase"] = "uploading"
-        try:
-            master.mav.mission_count_send(
-                master.target_system,
-                master.target_component,
-                total_count,
-                mavutil.mavlink.MAV_MISSION_TYPE_MISSION
-            )
-        except Exception as exc:
-            finish_mission_upload(
-                "error",
-                f"[GCS] Failed to send mission count: {exc}",
-                "warn"
-            )
-            return
-        print(f"[MISSION] Pixhawk cleared; sending {total_count} mission items.")
+        send_mission_count(master)
     elif phase == "uploading":
         waypoints = shared_context.get("pending_waypoints", [])
         if msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
@@ -360,28 +672,42 @@ def handle_mission_ack(master, msg):
                 "warn"
             )
 
-def execute_command(master, cmd):
+def execute_command(master, cmd, data=None):
+    data = data or {}
     cmd = cmd.strip().upper()
     print(f"\n[COMMAND DARI GCS]: >>> {cmd} <<<")
     if cmd == "ARM":
-        arm_disarm(master, True)
+        # Non-forced by default: bypassing PreArm (21196) hides calibration,
+        # RC and battery faults that make the motors unstable after takeoff.
+        arm_disarm(master, True, force=bool(data.get("force")))
+    elif cmd == "FORCE_ARM":
+        arm_disarm(master, True, force=True)
     elif cmd == "DISARM":
         arm_disarm(master, False)
     elif cmd in ("CALIBRATE", "CALIBRATE_GYRO"):
         calibrate_gyro(master)
+    elif cmd == "INIT_POWER_MODULE":
+        configure_power_module(master, data or None)
+    elif cmd in ("SET_BATT_CALIBRATION", "CALIBRATE_BATTERY"):
+        overrides = {
+            "BATT_VOLT_MULT": data.get("volt_mult"),
+            "BATT_AMP_PERVLT": data.get("amp_per_volt"),
+            "BATT_CAPACITY": data.get("capacity"),
+        }
+        shared_context["batt"].update({k: float(v) for k, v in overrides.items() if v is not None})
+        if data.get("cells"):
+            shared_context["batt_cells"] = int(data["cells"])
+        configure_power_module(master, overrides)
     elif cmd == "TAKEOFF":
-        # ArduCopter takeoff command: set mode GUIDED/ALT_HOLD lalu kirim takeoff altitude 2.0 meter
-        set_arducopter_mode(master, "GUIDED")
-        master.mav.command_long_send(
-            master.target_system,
-            master.target_component,
-            mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
-            0,
-            0, 0, 0, 0, 0, 0,
-            2.0  # Takeoff altitude 2 meter
-        )
-        print("[+] Command NAV_TAKEOFF (2m) dikirim.")
+        start_takeoff(master, data.get("altitude"))
     elif cmd in ("START_MISSION", "AUTO"):
+        if not shared_context["armed"]:
+            queue_web_log(
+                "[GCS] AUTO dibatalkan: drone belum ARM.",
+                "warn",
+                "DISARMED"
+            )
+            return
         set_arducopter_mode(master, "AUTO")
         queue_web_log("[PIXHAWK] Auto Mission Started (Mode: AUTO)", "info", "FLYING")
     elif cmd == "LAND":
@@ -443,12 +769,14 @@ async def websocket_command_task(master, backend_url):
                                 cmd_data = msg.get("data", {})
                                 cmd = cmd_data.get("command")
                                 if cmd:
-                                    execute_command(master, cmd)
+                                    # Hand off to the MAVLink reader thread: it is
+                                    # the only thread allowed to write to the FC.
+                                    queue_command(cmd, cmd_data)
                             elif msg.get("event") == "upload_mission":
                                 mission_data = msg.get("data", {})
                                 wps = mission_data.get("waypoints", [])
                                 if wps:
-                                    start_mission_upload(master, wps)
+                                    shared_context["mission_upload_request"] = wps
                         except Exception as e:
                             print(f"[WS] Error parsing: {e}")
                 finally:
@@ -468,6 +796,19 @@ def mavlink_reader_thread(master):
 
     while shared_context["running"]:
         try:
+            # MAVLink commands arrive from the asyncio WebSocket task; execute
+            # them here so there is exactly one writer to the FC.
+            pending_cmd = take_command()
+            if pending_cmd:
+                execute_command(master, pending_cmd["command"], pending_cmd.get("data"))
+
+            pending_upload = shared_context.get("mission_upload_request")
+            if pending_upload and not shared_context.get("uploading_mission"):
+                shared_context["mission_upload_request"] = None
+                start_mission_upload(master, pending_upload)
+
+            advance_takeoff(master)
+
             upload_started_at = shared_context.get("mission_upload_started_at")
             if upload_started_at and time.monotonic() - upload_started_at > 30:
                 finish_mission_upload(
@@ -475,6 +816,26 @@ def mavlink_reader_thread(master):
                     "[PIXHAWK] Mission upload timed out waiting for a MAVLink response.",
                     "warn"
                 )
+            # Some ArduCopter builds never ACK MISSION_CLEAR_ALL. Waiting forever
+            # is why the upload used to hang; fall through to MISSION_COUNT after
+            # 3 s of silence.
+            elif (shared_context.get("mission_upload_phase") == "clearing"
+                  and upload_started_at
+                  and time.monotonic() - upload_started_at > 3.0):
+                queue_web_log(
+                    "[PIXHAWK] No ACK for mission clear; sending mission count anyway.",
+                    "system",
+                    mission_upload_status="pending"
+                )
+                send_mission_count(master)
+            elif (shared_context.get("mission_upload_phase") == "uploading"
+                  and time.monotonic() - shared_context.get("mission_upload_last_progress", 0.0) > 5.0):
+                queue_web_log(
+                    "[PIXHAWK] Waiting for next MISSION_REQUEST from FC...",
+                    "system",
+                    mission_upload_status="pending"
+                )
+                shared_context["mission_upload_last_progress"] = time.monotonic()
 
             # Verify that the last mode change actually took effect. A silently
             # rejected mode change is exactly what makes "RC tidak bisa menimpa"
@@ -519,6 +880,7 @@ def mavlink_reader_thread(master):
 
             if msg_type in ('MISSION_REQUEST', 'MISSION_REQUEST_INT'):
                 if shared_context.get("mission_upload_phase") == "uploading" and shared_context.get("pending_waypoints"):
+                    shared_context["mission_upload_last_progress"] = time.monotonic()
                     seq = msg.seq
                     wps = shared_context["pending_waypoints"]
                     total_count = len(wps) + 1
@@ -553,6 +915,12 @@ def mavlink_reader_thread(master):
                             mavutil.mavlink.MAV_MISSION_TYPE_MISSION
                         )
                         print(f"  -> Terkirim WP #{seq}: Lat {wp['lat']:.6f}, Lng {wp['lng']:.6f}, Alt {wp.get('alt', 15.0)}m")
+                    if seq == 0 or seq == total_count - 1 or seq % 10 == 0:
+                        queue_web_log(
+                            f"[GCS] Mission item {seq + 1}/{total_count} sent to Pixhawk...",
+                            "system",
+                            mission_upload_status="pending"
+                        )
 
             elif msg_type == 'MISSION_ACK':
                 handle_mission_ack(master, msg)
@@ -560,6 +928,27 @@ def mavlink_reader_thread(master):
             elif msg_type == 'HEARTBEAT':
                 if msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
                     continue
+                # Custom flight mode name first, so state change logs can name it.
+                mode_map = master.mode_mapping() or {}
+                current_mode_name = None
+                for name, mid in mode_map.items():
+                    if mid == msg.custom_mode:
+                        current_mode_name = name
+                        break
+                if current_mode_name and current_mode_name != shared_context["flight_mode"]:
+                    prev_mode = shared_context["flight_mode"]
+                    shared_context["flight_mode"] = current_mode_name
+                    pwm = shared_context.get("rc_modeswitch_pwm")
+                    ch = shared_context.get("mode_switch_ch") or 5
+                    if pwm:
+                        slot = rc_mode_slot(pwm)
+                        source = f"saklar RC CH{ch}={pwm}us, slot {slot}"
+                    else:
+                        source = f"saklar RC CH{ch} (belum ada sinyal RC)"
+                    queue_web_log(
+                        f"[RC] Flight Mode {prev_mode} -> {current_mode_name} ({source})",
+                        "system"
+                    )
                 # Status armed / disarmed
                 is_armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                 if is_armed != shared_context["armed"]:
@@ -575,38 +964,11 @@ def mavlink_reader_thread(master):
                         shared_context["max_alt"] = telemetry_data["altitude"]
                         shared_context["speed_sum"] = 0.0
                         shared_context["speed_count"] = 0
+                        start_blackbox_session()
                     else:
-                        start_dt = shared_context.get("flight_start_time")
-                        if start_dt and shared_context["token"]:
-                            end_dt = datetime.now(timezone.utc)
-                            avg_spd = round(shared_context["speed_sum"] / max(1, shared_context["speed_count"]), 2)
-                            try:
-                                http_session.post(
-                                    f"{shared_context['backend_url']}/api/v1/flight-logs",
-                                    json={
-                                        "drone_id": DRONE_ID,
-                                        "start_time": start_dt.isoformat(),
-                                        "end_time": end_dt.isoformat(),
-                                        "max_altitude": round(shared_context["max_alt"], 2),
-                                        "avg_speed": avg_spd,
-                                        "distance": round(avg_spd * (end_dt - start_dt).total_seconds(), 2)
-                                    },
-                                    headers=shared_context["headers"],
-                                    timeout=1.0
-                                )
-                                queue_web_log("[GCS] Flight session saved to database.", "info")
-                            except Exception:
-                                pass
-                        shared_context["flight_start_time"] = None
-                # Custom flight mode name
-                mode_map = master.mode_mapping()
-                if mode_map:
-                    for name, mid in mode_map.items():
-                        if mid == msg.custom_mode:
-                            if name != shared_context["flight_mode"]:
-                                shared_context["flight_mode"] = name
-                                queue_web_log(f"[PIXHAWK] Flight Mode -> {name}", "system")
-                            break
+                        shared_context["takeoff_seq"] = None
+                        save_flight_session(http_session)
+                record_blackbox_sample()
 
             elif msg_type == 'ATTITUDE':
                 # Convert radians ke derajat; yaw dinormalisasi ke 0..360
@@ -683,7 +1045,12 @@ def mavlink_reader_thread(master):
                 voltage_mv = getattr(msg, "voltage_battery", 0xFFFF)
                 if 0 < voltage_mv < 0xFFFF:
                     telemetry_data["voltage"] = round(voltage_mv / 1000.0, 2)
+                # SYS_STATUS.current_battery is in centi-amps; -1 = unsupported.
+                current_ca = getattr(msg, "current_battery", -1)
+                if 0 <= current_ca < 32767:
+                    telemetry_data["current"] = round(current_ca / 100.0, 2)
                 apply_battery_fallback()
+                record_battery_extremes()
 
             elif msg_type == 'BATTERY_STATUS':
                 remaining = getattr(msg, "battery_remaining", -1)
@@ -692,7 +1059,11 @@ def mavlink_reader_thread(master):
                 voltages = [v for v in getattr(msg, "voltages", []) if 0 < v < 0xFFFF]
                 if voltages:
                     telemetry_data["voltage"] = round(sum(voltages) / 1000.0, 2)
+                current_ca = getattr(msg, "current_battery", -1)
+                if 0 <= current_ca < 32767:
+                    telemetry_data["current"] = round(current_ca / 100.0, 2)
                 apply_battery_fallback()
+                record_battery_extremes()
 
             elif msg_type == 'RADIO_STATUS':
                 # Dikirim oleh modem telemetri (SiK 433MHz) atau receiver ELRS
@@ -765,6 +1136,13 @@ def mavlink_reader_thread(master):
                         f"[RC] Slot saklar {slot} -> {mode_name_for_id(master, mode_id)}",
                         "system"
                     )
+                elif pname in ("BATT_MONITOR", "BATT_VOLT_MULT", "BATT_AMP_PERVLT",
+                               "BATT_CAPACITY", "BATT_VOLT_PIN", "BATT_CURR_PIN"):
+                    shared_context.setdefault("batt_params_seen", {})[pname] = round(float(pvalue), 3)
+                    shared_context.setdefault("batt", {})[pname] = float(pvalue)
+                    if len(shared_context["batt_params_seen"]) >= 4 and not shared_context.get("batt_config_logged"):
+                        shared_context["batt_config_logged"] = True
+                        log_battery_config()
 
             elif msg_type == 'COMMAND_ACK':
                 ack_map = {
@@ -824,16 +1202,21 @@ def mavlink_reader_thread(master):
                     rc_str = "RC:NONE!"
                 fix_short = {0: "NoGPS", 1: "NoFix", 2: "2DFix", 3: "3DFix", 4: "DGPS", 5: "RTK"}.get(shared_context.get("gps_fix", 0), "GPS?")
                 sats_num = shared_context.get("gps_sats", 0)
+                v = telemetry_data.get("voltage")
+                c = telemetry_data.get("current")
+                batt_extra = f"{v:.2f}V" if v else "?.??V"
+                batt_extra += f" {c:.1f}A" if c is not None else " ?.?A"
                 print(
                     f"\r[{arm_str:8s}|{mode_str:9s}] "
                     f"R:{telemetry_data['roll']:5.1f}° P:{telemetry_data['pitch']:5.1f}° Y:{telemetry_data['yaw']:5.1f}° | "
                     f"GPS:{fix_short}({sats_num}sat) {telemetry_data['latitude']:.5f},{telemetry_data['longitude']:.5f} | "
                     f"Alt:{telemetry_data['altitude']:5.1f}m Spd:{telemetry_data['speed']:4.1f}m/s | "
-                    f"Bat:{telemetry_data['battery']:3.0f}% | "
+                    f"Bat:{telemetry_data['battery']:3.0f}% {batt_extra} | "
                     f"RSSI:{telemetry_data['rssi']}dBm {rc_str}  ",
                     end="", flush=True
                 )
                 last_disp = now
+                record_blackbox_sample()
 
                 # POST ke backend (auto-login / retry jika backend baru menyala)
                 if not shared_context["token"]:
@@ -856,20 +1239,61 @@ def mavlink_reader_thread(master):
             if shared_context["running"]:
                 time.sleep(0.01)
 
+def resolve_connection(args):
+    """Return (mavlink_connection_string, is_network).
+
+    Serial: COM8 / /dev/ttyUSB0.
+    WiFi module (UDP): --udp-port 14550 -> udpin:0.0.0.0:14550, or an explicit
+    --port udpin:0.0.0.0:14550 | udpout:192.168.4.1:14550 | tcp:192.168.4.1:5760.
+    """
+    if getattr(args, "udp_port", None):
+        return f"udpin:0.0.0.0:{int(args.udp_port)}", True
+    port = (args.port or "").strip()
+    if port.startswith("udp:"):
+        rest = port[4:]
+        if rest.isdigit():
+            return f"udpin:0.0.0.0:{rest}", True
+        return f"udpout:{rest}", True
+    scheme = port.split(":", 1)[0].lower()
+    if scheme in ("udpin", "udpout", "udpbcast", "udp", "tcp", "tcpin", "tcpout"):
+        return port, True
+    return port, False
+
 def main():
-    parser = argparse.ArgumentParser(description="Aero-Link GCS - Pixhawk 433MHz Telemetry Bridge")
-    parser.add_argument("--port", type=str, default=DEFAULT_PORT, help="COM port (default: COM8)")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Baud rate (default: 57600)")
+    parser = argparse.ArgumentParser(description="Aero-Link GCS - Pixhawk Telemetry Bridge (Serial 433MHz / WiFi UDP)")
+    parser.add_argument("--port", type=str, default=DEFAULT_PORT, help="COM port (default: COM8), or udpin:0.0.0.0:14550 / udpout:IP:PORT / tcp:IP:PORT")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Baud rate for serial port (default: 57600)")
+    parser.add_argument("--udp-port", type=int, default=None, help="Listen for MAVLink over WiFi UDP on 0.0.0.0:<port> (e.g. 14550)")
     parser.add_argument("--url", type=str, default=DEFAULT_BACKEND_URL, help="Backend URL (default: http://127.0.0.1:8000)")
     parser.add_argument("--disarm-delay", type=int, default=0, help="Auto disarm delay in seconds (0 = disabled, default: 0)")
+    parser.add_argument("--takeoff-alt", type=float, default=5.0, help="Default TAKEOFF altitude in meters (default: 5)")
+    parser.add_argument("--allow-no-gps", action="store_true", help="Allow GUIDED takeoff without 3D GPS fix (dangerous)")
+    parser.add_argument("--batt-monitor", type=int, default=4, help="BATT_MONITOR value written at start (4 = analog volt+current, default 4)")
+    parser.add_argument("--batt-volt-mult", type=float, default=10.1, help="BATT_VOLT_MULT calibration (default 10.1)")
+    parser.add_argument("--batt-amp-pervlt", type=float, default=17.0, help="BATT_AMP_PERVLT calibration (default 17.0)")
+    parser.add_argument("--batt-capacity", type=float, default=5200.0, help="BATT_CAPACITY in mAh (default 5200)")
+    parser.add_argument("--batt-cells", type=int, default=3, help="LiPo cell count for voltage->%% estimate (default 3)")
+    parser.add_argument("--no-power-init", action="store_true", help="Do not write power module params at startup")
     args = parser.parse_args()
 
     args.url = args.url.rstrip("/")
     shared_context["backend_url"] = args.url
+    shared_context["allow_no_gps"] = args.allow_no_gps
+    shared_context["takeoff_alt"] = args.takeoff_alt
+    shared_context["batt_cells"] = args.batt_cells
+    shared_context["batt"].update({
+        "BATT_MONITOR": float(args.batt_monitor),
+        "BATT_VOLT_MULT": float(args.batt_volt_mult),
+        "BATT_AMP_PERVLT": float(args.batt_amp_pervlt),
+        "BATT_CAPACITY": float(args.batt_capacity),
+    })
 
+    conn_str, is_network = resolve_connection(args)
     print("=" * 68)
-    print(f"  AERO-LINK GCS: Pixhawk 2.4.8 Telemetry Bridge (433MHz)")
-    print(f"  Port: {args.port} | Baud: {args.baud} | Backend: {args.url}")
+    print("  AERO-LINK GCS: Pixhawk Telemetry Bridge")
+    print(f"  Link: {conn_str} ({'WiFi UDP/TCP' if is_network else f'Serial @ {args.baud}'})")
+    print(f"  Backend: {args.url}")
+    print(f"  Power module: {'disabled (--no-power-init)' if args.no_power_init else f'auto-init BATT_MONITOR={args.batt_monitor}'}")
     print("=" * 68)
 
     # Auth backend
@@ -878,22 +1302,31 @@ def main():
     else:
         print("[+] Berhasil terotentikasi dengan backend FastAPI.")
 
-    # Hubungkan ke Telemetry Radio 433MHz via MAVLink
-    print(f"[~] Membuka port {args.port} @ {args.baud} baud...")
-    try:
-        master = mavutil.mavlink_connection(args.port, baud=args.baud)
-    except Exception as e:
-        print(f"[-] Gagal membuka port {args.port}: {e}")
-        sys.exit(1)
+    # Hubungkan ke flight controller: serial radio / WiFi UDP
+    if is_network:
+        print(f"[~] Membuka link jaringan: {conn_str}...")
+        try:
+            master = mavutil.mavlink_connection(conn_str)
+        except Exception as e:
+            print(f"[-] Gagal membuka link {conn_str}: {e}")
+            sys.exit(1)
+    else:
+        print(f"[~] Membuka port {conn_str} @ {args.baud} baud...")
+        try:
+            master = mavutil.mavlink_connection(conn_str, baud=args.baud)
+        except Exception as e:
+            print(f"[-] Gagal membuka port {conn_str}: {e}")
+            sys.exit(1)
 
-    print("[~] Menunggu Heartbeat dari Pixhawk 2.4.8...")
-    hb = master.wait_heartbeat(timeout=10)
+    print("[~] Menunggu Heartbeat dari flight controller...")
+    hb = master.wait_heartbeat(timeout=15)
     if not hb:
-        print("[-] Timeout: Tidak menerima Heartbeat dari Pixhawk. Periksa kabel dan radio.")
+        print("[-] Timeout: Tidak menerima Heartbeat dari FC. Periksa kabel/radio/port UDP.")
         sys.exit(1)
 
     print(f"[+] Heartbeat terdeteksi! Autopilot Type: {hb.autopilot}, System: {master.target_system}")
     request_message_streams(master)
+    request_battery_stream(master)
     # Learn which RC channel carries the flight-mode switch + what each switch
     # slot selects. This is what the operator needs to know for an RC takeover.
     request_param(master, "FLTMODE_CH")
@@ -901,6 +1334,9 @@ def main():
         request_param(master, f"FLTMODE{slot}")
     # DISARM_DELAY is an INT16 param; send it as REAL32 so the FC accepts it.
     set_pixhawk_param(master, "DISARM_DELAY", args.disarm_delay, mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
+    request_battery_params(master)
+    if not args.no_power_init:
+        configure_power_module(master)
 
     # Thread pembaca MAVLink
     reader_thread = threading.Thread(target=mavlink_reader_thread, args=(master,), daemon=True)
@@ -913,8 +1349,11 @@ def main():
         print("\n[!] Bridge dihentikan oleh pengguna.")
     finally:
         shared_context["running"] = False
+        # Save the flight in progress so a Ctrl-C mid-flight is not lost.
+        if shared_context.get("flight_start_time"):
+            save_flight_session(requests.Session())
         master.close()
-        print("[+] Port serial ditutup. Selesai.")
+        print("[+] Link ditutup. Selesai.")
 
 if __name__ == "__main__":
     main()

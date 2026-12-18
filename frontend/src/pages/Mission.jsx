@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useTelemetry } from "../context/TelemetryContext";
 import { MapContainer, TileLayer, Marker, Polyline, useMapEvents, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { normalizeHeading, headingDegrees } from "../utils/heading";
+import { isValidGps } from "../utils/gps";
 import { Map, Navigation, Trash2, Play, Power, HelpCircle, X, UploadCloud, CheckCircle2, Hand } from "lucide-react";
 
 // Fix Leaflet icons with custom SVGs to bypass Vite bundle path issues and match warm theme
@@ -37,13 +38,23 @@ function MapClickHandler({ onMapClick }) {
   return null;
 }
 
-// Auto-pan map to follow drone position
+// Center on the first real GPS fix and follow the drone while airborne
 function MapFollower({ position, droneState }) {
   const map = useMap();
+  const centeredOnce = useRef(false);
 
-  if (droneState === "FLYING" || droneState === "TAKEOFF") {
-    map.panTo(position, { animate: true, duration: 0.5 });
-  }
+  useEffect(() => {
+    if (position && !centeredOnce.current) {
+      centeredOnce.current = true;
+      map.setView(position, 17, { animate: false });
+    }
+  }, [position, map]);
+
+  useEffect(() => {
+    if (position && (droneState === "FLYING" || droneState === "TAKEOFF")) {
+      map.panTo(position, { animate: true, duration: 0.5 });
+    }
+  }, [position, droneState, map]);
 
   return null;
 }
@@ -76,19 +87,19 @@ export default function Mission() {
         }
     };
 
-    const dronePosition = [
-      currentTelemetry?.latitude || -6.2088, 
-      currentTelemetry?.longitude || 106.8456
-    ];
+    const hasGps = isValidGps(currentTelemetry?.latitude, currentTelemetry?.longitude);
+    const dronePosition = hasGps
+      ? [Number(currentTelemetry.latitude), Number(currentTelemetry.longitude)]
+      : null;
 
-    // Build drone trail from telemetry history
+    // Build drone trail from telemetry history (real GPS only)
     const droneTrail = telemetryHistory
-      .filter(t => t.altitude > 0.5)
-      .map(t => [t.latitude, t.longitude]);
+      .filter(t => t.altitude > 0.5 && isValidGps(t.latitude, t.longitude))
+      .map(t => [Number(t.latitude), Number(t.longitude)]);
 
-    // Build line path linking drone coordinate to all sequential waypoints
+    // Build line path linking drone coordinate (if GPS fixed) to all sequential waypoints
     const waypointPath = [
-      dronePosition,
+      ...(dronePosition ? [dronePosition] : []),
       ...waypoints.map(w => [w.lat, w.lng])
     ];
 
@@ -167,8 +178,8 @@ export default function Mission() {
                 {/* Leaflet Map Widget */}
                 <div className="lg:col-span-2 glass-panel p-2 rounded-2xl border border-amber-500/15 overflow-hidden h-[450px] relative">
                     <MapContainer 
-                        center={dronePosition} 
-                        zoom={17} 
+                        center={[0, 0]} 
+                        zoom={2} 
                         className="w-full h-full rounded-xl z-0"
                     >
                         <TileLayer
@@ -182,11 +193,13 @@ export default function Mission() {
                         {/* Auto-follow drone */}
                         <MapFollower position={dronePosition} droneState={droneState} />
 
-                        {/* Drone Marker */}
-                        <Marker 
-                            position={dronePosition} 
-                            icon={createDroneIcon(headingDegrees(currentTelemetry?.yaw))}
-                        />
+                        {/* Drone Marker (only with real GPS fix) */}
+                        {dronePosition && (
+                            <Marker 
+                                position={dronePosition} 
+                                icon={createDroneIcon(headingDegrees(currentTelemetry?.yaw))}
+                            />
+                        )}
 
                         {/* Drone Trail (actual path taken) */}
                         {droneTrail.length > 1 && (
@@ -208,12 +221,14 @@ export default function Mission() {
                         ))}
 
                         {/* Flight Vector Path line */}
-                        <Polyline 
-                            positions={waypointPath} 
-                            color="#d97706" 
-                            dashArray="5, 10" 
-                            weight={3} 
-                        />
+                        {waypointPath.length > 1 && (
+                            <Polyline 
+                                positions={waypointPath} 
+                                color="#d97706" 
+                                dashArray="5, 10" 
+                                weight={3} 
+                            />
+                        )}
                     </MapContainer>
 
                     {/* Helper Tooltip Overlay */}

@@ -35,10 +35,13 @@ class Telemetry(Base):
     yaw = Column(Float)
 
     battery = Column(Float)
+    voltage = Column(Float, nullable=True)
+    current = Column(Float, nullable=True)
     speed = Column(Float)
 
     rssi = Column(Integer)
     snr = Column(Float)
+    lq = Column(Integer, nullable=True)
 
     created_at = Column(
         DateTime,

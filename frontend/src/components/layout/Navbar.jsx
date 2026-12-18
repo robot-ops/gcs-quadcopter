@@ -13,6 +13,7 @@ import { useState } from "react";
 import { useTelemetry } from "../../context/TelemetryContext";
 import { useAuth } from "../../context/AuthContext";
 import { isWebSerialSupported } from "../../services/webSerialMavlink";
+import { isValidGps } from "../../utils/gps";
 
 export default function Navbar() {
     const {
@@ -52,6 +53,8 @@ export default function Navbar() {
         if (level < 50) return "text-amber-500 fill-amber-500/10";
         return "text-emerald-500 fill-emerald-500/10";
     };
+
+    const hasGps = isValidGps(currentTelemetry?.latitude, currentTelemetry?.longitude);
 
     return (
         <header className="h-16 glass-panel border-b border-amber-500/15 flex items-center justify-between px-6 z-10">
@@ -166,11 +169,9 @@ export default function Navbar() {
                             style={{ animationDuration: "4s" }}
                         />
                         <span
-                            className={`font-semibold display-font uppercase ${currentTelemetry?.altitude > 0.5 ? "text-amber-600" : "text-stone-400"}`}
+                            className={`font-semibold display-font uppercase ${hasGps ? "text-amber-600" : "text-stone-400"}`}
                         >
-                            {currentTelemetry?.altitude > 0.5
-                                ? "GPS LOCK (3D)"
-                                : "GPS ACQUIRING"}
+                            {hasGps ? "GPS LOCK (3D)" : "GPS ACQUIRING"}
                         </span>
                     </div>
 

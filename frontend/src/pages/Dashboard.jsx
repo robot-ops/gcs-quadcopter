@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { useTelemetry } from "../context/TelemetryContext";
 import MapTracking from "./MapTracking";
 import AltitudeCard from "../components/cards/AltitudeCard";
@@ -12,7 +12,6 @@ import { Terminal, Cpu } from "lucide-react";
 
 export default function Dashboard() {
     const { currentTelemetry, droneState, eventLogs, addEventLog, settings } = useTelemetry();
-    const [activeView, setActiveView] = useState("3d");
     const heading = headingDegrees(currentTelemetry?.yaw);
     // Only log when a value crosses into the danger zone (not on every telemetry
     // frame), otherwise the terminal fills with near-identical warnings in seconds.
@@ -77,41 +76,24 @@ export default function Dashboard() {
             {/* Telemetry Card Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                 <AltitudeCard altitude={currentTelemetry?.altitude} />
-                <BatteryCard battery={currentTelemetry?.battery} voltage={currentTelemetry?.voltage} />
+                <BatteryCard battery={currentTelemetry?.battery} voltage={currentTelemetry?.voltage} current={currentTelemetry?.current} />
                 <GPSCard latitude={currentTelemetry?.latitude} longitude={currentTelemetry?.longitude} />
                 <LoRaSignalCard rssi={currentTelemetry?.rssi} snr={currentTelemetry?.snr} lq={currentTelemetry?.lq} />
                 <SpeedCard speed={currentTelemetry?.speed} />
             </div>
 
             {/* Instrument Panels (PFD & Compass) + System Log Terminal */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-4 gap-6">
                 
-                {/* Primary Flight Display (PFD) */}
+                {/* Primary Flight Display (PFD) — 2D */}
                 <div className="glass-panel p-5 rounded-2xl border border-amber-500/15 flex flex-col items-center min-h-[352px]">
                     <h3 className="text-xs uppercase tracking-widest font-bold text-stone-500 display-font mb-4 w-full flex items-center justify-between">
                         <span>Attitude Indicator</span>
-                        <div className="flex bg-amber-500/10 p-0.5 rounded-lg border border-amber-500/10 shrink-0">
-                            <button
-                                onClick={() => setActiveView("2d")}
-                                className={`px-2 py-0.5 rounded text-[9px] font-bold display-font uppercase transition-all cursor-pointer ${
-                                    activeView === "2d" ? "bg-amber-500 text-white shadow-xs" : "text-stone-600 hover:text-stone-850"
-                                }`}
-                            >
-                                2D PFD
-                            </button>
-                            <button
-                                onClick={() => setActiveView("3d")}
-                                className={`px-2 py-0.5 rounded text-[9px] font-bold display-font uppercase transition-all cursor-pointer ${
-                                    activeView === "3d" ? "bg-amber-500 text-white shadow-xs" : "text-stone-600 hover:text-stone-850"
-                                }`}
-                            >
-                                3D Twin
-                            </button>
-                        </div>
+                        <span className="text-[9px] font-bold text-amber-700 px-2 py-0.5 rounded bg-amber-500/10 display-font uppercase tracking-wider">2D PFD</span>
                     </h3>
                     
-                    {activeView === "2d" ? (
-                        <>
+                    <>
+
                             {/* The artificial horizon sphere container */}
                             <div className="relative w-48 h-48 rounded-full border-4 border-amber-500/20 bg-stone-100 overflow-hidden shadow-inner flex items-center justify-center">
                                 
@@ -180,12 +162,32 @@ export default function Dashboard() {
                                     <span className="mono-font text-base font-bold text-stone-800">{currentTelemetry?.roll}°</span>
                                 </div>
                             </div>
-                        </>
-                    ) : (
-                        <div className="w-full h-[264px] rounded-xl overflow-hidden border border-amber-500/10">
-                            <DroneTwin />
+                    </>
+                </div>
+
+                {/* 3D Digital Twin — separate card */}
+                <div className="glass-panel p-5 rounded-2xl border border-amber-500/15 flex flex-col items-center min-h-[352px]">
+                    <h3 className="text-xs uppercase tracking-widest font-bold text-stone-500 display-font mb-4 w-full flex items-center justify-between">
+                        <span>Digital Twin 3D</span>
+                        <span className="text-[9px] font-bold text-amber-700 px-2 py-0.5 rounded bg-amber-500/10 display-font uppercase tracking-wider">3D WebGL</span>
+                    </h3>
+                    <div className="w-full h-[264px] rounded-xl overflow-hidden border border-amber-500/10">
+                        <DroneTwin />
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 mt-3 w-full text-center">
+                        <div className="bg-white/40 border border-amber-500/10 p-1.5 rounded-lg">
+                            <span className="text-[9px] uppercase font-bold text-stone-500 tracking-wider display-font block">Roll</span>
+                            <span className="mono-font text-xs font-bold text-stone-800">{currentTelemetry?.roll}°</span>
                         </div>
-                    )}
+                        <div className="bg-white/40 border border-amber-500/10 p-1.5 rounded-lg">
+                            <span className="text-[9px] uppercase font-bold text-stone-500 tracking-wider display-font block">Pitch</span>
+                            <span className="mono-font text-xs font-bold text-stone-800">{currentTelemetry?.pitch}°</span>
+                        </div>
+                        <div className="bg-white/40 border border-amber-500/10 p-1.5 rounded-lg">
+                            <span className="text-[9px] uppercase font-bold text-stone-500 tracking-wider display-font block">Yaw</span>
+                            <span className="mono-font text-xs font-bold text-stone-800">{heading}°</span>
+                        </div>
+                    </div>
                 </div>
 
                 {/* Compass Heading Indicator */}

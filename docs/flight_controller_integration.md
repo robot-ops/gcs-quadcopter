@@ -26,7 +26,14 @@ Digunakan untuk membaca data navigasi instrumen utama penerbangan.
 
 ### 1.4. `SYS_STATUS` (Message ID: #1)
 Digunakan untuk memantau status daya kelistrikan utama sistem wahana.
+* **`voltage_battery`**: Tegangan pack baterai (mV).
+* **`current_battery`**: Arus baterai (centi-amp; `-1` = tidak tersedia).
 * **`battery_remaining`**: Kapasitas sisa baterai (persentase, 0-100%).
+
+### 1.4.1. `BATTERY_STATUS` (Message ID: #147)
+* **`voltages[10]`**: Tegangan sel (mV, dijumlahkan).
+* **`current_battery`**: Arus baterai (centi-amp).
+* **`battery_remaining`**: Kapasitas sisa (%).
 
 ### 1.5. `RADIO_STATUS` (Message ID: #109)
 Digunakan untuk membaca kualitas tautan radio frekuensi langsung dari modul telemetry SiK 433MHz.
@@ -93,10 +100,21 @@ Untuk wahana fisik Pixhawk 2.4.8 dengan modul radio telemetri 433MHz:
 python drone/pixhawk_bridge.py --port COM8 --baud 57600 --url http://127.0.0.1:8000
 ```
 Argumen yang didukung:
-* `--port`: Port serial modul ground radio (misal `COM8` di Windows atau `/dev/ttyUSB0` di Linux).
+* `--port`: Port serial (`COM8`, `/dev/ttyUSB0`) atau string koneksi pymavlink (`udpin:0.0.0.0:14550`, `udpout:192.168.4.1:14550`, `tcp:...`).
+* `--udp-port`: Shortcut WiFi UDP, listen di `0.0.0.0:<port>` (misal `14550`).
 * `--baud`: Baud rate radio telemetri (default: `57600`).
 * `--url`: URL server backend FastAPI (lokal `http://127.0.0.1:8000` atau URL/IP VPS produksi).
 * `--disarm-delay`: Durasi auto-disarm Pixhawk dalam detik (`0` untuk menonaktifkan auto-disarm saat pengujian darat).
+* `--takeoff-alt`: Target altitude TAKEOFF (default `5` m).
+* `--allow-no-gps`: Izinkan TAKEOFF meski GPS belum 3D fix (berisiko; default ditolak).
+* `--batt-monitor`, `--batt-volt-mult`, `--batt-amp-pervlt`, `--batt-capacity`, `--batt-cells`, `--no-power-init`: inisialisasi power module dan estimasi kapasitas baterai.
+
+Contoh WiFi UDP:
+```bash
+python drone/pixhawk_bridge.py --udp-port 14550 --url http://127.0.0.1:8000
+```
+
+Catatan keamanan TAKEOFF: bridge menjalankan urutan ARM non-forced → konfirmasi `ARMED` → pindah `GUIDED` → konfirmasi mode `GUIDED` → baru mengirim `MAV_CMD_NAV_TAKEOFF`. Jika GPS belum 3D fix atau PreArm gagal, TAKEOFF dibatalkan.
 
 ## 4. Pengambilalihan RC saat misi AUTO
 

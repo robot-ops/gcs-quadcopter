@@ -1,7 +1,7 @@
 import { Battery, BatteryCharging, BatteryWarning, BatteryLow } from "lucide-react";
 import { useTelemetry } from "../../context/TelemetryContext";
 
-export default function BatteryCard({ battery, voltage }) {
+export default function BatteryCard({ battery, voltage, current }) {
     const { droneState, settings } = useTelemetry();
 
     const hasBattery = Number.isFinite(Number(battery)) && Number(battery) >= 0;
@@ -13,6 +13,7 @@ export default function BatteryCard({ battery, voltage }) {
     const isCritical = hasBattery && batteryPct < Math.max(5, threshold / 2);
 
     const hasVoltage = Number.isFinite(Number(voltage)) && Number(voltage) > 0;
+    const hasCurrent = Number.isFinite(Number(current)) && Number(current) >= 0;
 
     const getIcon = () => {
         if (!hasBattery) return <BatteryLow size={24} className="text-stone-400" />;
@@ -69,10 +70,12 @@ export default function BatteryCard({ battery, voltage }) {
                         style={{ width: `${hasBattery ? batteryPct : 0}%` }}
                     ></div>
                 </div>
-                <div className="flex justify-between items-center text-[10px] text-stone-500 mt-2 font-medium">
+                <div className="flex justify-between items-center text-[10px] text-stone-500 mt-2 font-medium gap-2">
                     <span>{statusLabel}</span>
-                    <span className="mono-font font-semibold text-stone-600">
+                    <span className="mono-font font-semibold text-stone-600 whitespace-nowrap">
                         {hasVoltage ? `${Number(voltage).toFixed(2)} V` : "— V"}
+                        {" · "}
+                        {hasCurrent ? `${Number(current).toFixed(1)} A` : "— A"}
                     </span>
                 </div>
             </div>

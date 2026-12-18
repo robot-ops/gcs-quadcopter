@@ -7,4 +7,4 @@ from .telemetry import Telemetry
 from .command import Command
 from .mission import Mission
 from .waypoint import Waypoint
-from .flight_log import FlightLog
+from .flight_log import FlightLog, FlightLogSample

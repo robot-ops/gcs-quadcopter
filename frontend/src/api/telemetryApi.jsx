@@ -51,3 +51,10 @@ export const deleteFlightLogApi = async (logId) => {
     const response = await apiClient.delete(`/flight-logs/${logId}`);
     return response.data;
 };
+
+export const getFlightLogSamplesApi = async (logId, limit = 20000) => {
+    const response = await apiClient.get(`/flight-logs/${logId}/samples`, {
+        params: { limit }
+    });
+    return response.data;
+};

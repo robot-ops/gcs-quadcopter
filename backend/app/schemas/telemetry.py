@@ -17,14 +17,14 @@ class TelemetryCreate(BaseModel):
     yaw: float
 
     battery: float
+    voltage: Optional[float] = None
+    current: Optional[float] = None
     speed: float
 
     rssi: int
     snr: float
 
-    # Live-only extras (broadcast over WebSocket, not persisted) so the GCS can
-    # show real pack voltage and ELRS link quality.
-    voltage: Optional[float] = None
+    # Live-only link quality (broadcast + persisted)
     lq: Optional[int] = None
 
 
@@ -43,10 +43,13 @@ class TelemetryResponse(BaseModel):
     yaw: float
 
     battery: float
+    voltage: Optional[float] = None
+    current: Optional[float] = None
     speed: float
 
     rssi: int
     snr: float
+    lq: Optional[int] = None
 
     created_at: datetime
 
