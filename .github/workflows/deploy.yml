@@ -74,6 +74,9 @@ jobs:
             source .venv/bin/activate
             pip install --no-cache-dir -r requirements.txt
 
+            echo "⏸️ Stopping backend before migration (avoid MySQL metadata lock)..."
+            sudo systemctl stop aerolink-backend || true
+
             echo "🗄️ Running database migrations..."
             CURRENT_REV=$(alembic current 2>/dev/null | grep -oE '^[0-9a-f]{12}' | tail -1 || true)
             if [ -z "$CURRENT_REV" ]; then
@@ -83,7 +86,7 @@ jobs:
                 alembic stamp 395c39b812fb
               fi
             fi
-            alembic upgrade head
+            timeout 180 alembic upgrade head
 
             echo "🌱 Running database seed if needed..."
             python -m app.database.seed || true
