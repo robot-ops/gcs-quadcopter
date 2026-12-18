@@ -74,7 +74,18 @@ jobs:
             source .venv/bin/activate
             pip install --no-cache-dir -r requirements.txt
 
-            echo "🗄️ Running database migrations / seed if needed..."
+            echo "🗄️ Running database migrations..."
+            CURRENT_REV=$(alembic current 2>/dev/null | grep -oE '^[0-9a-f]{12}' | tail -1 || true)
+            if [ -z "$CURRENT_REV" ]; then
+              EXISTING_DB=$(python -c "from sqlalchemy import inspect; from app.database.session import engine; print('yes' if 'users' in inspect(engine).get_table_names() else 'no')")
+              if [ "$EXISTING_DB" = "yes" ]; then
+                echo "Existing schema without alembic_version; stamping baseline 395c39b812fb..."
+                alembic stamp 395c39b812fb
+              fi
+            fi
+            alembic upgrade head
+
+            echo "🌱 Running database seed if needed..."
             python -m app.database.seed || true
 
             echo "🔄 Restarting Aero-Link Backend Service..."
